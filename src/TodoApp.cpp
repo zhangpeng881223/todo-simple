@@ -289,6 +289,72 @@ QString normalizedWindowLayer(const QString &layer)
     return QStringLiteral("normal");
 }
 
+QScreen *screenByName(const QString &name)
+{
+    if (name.isEmpty()) {
+        return nullptr;
+    }
+    const QList<QScreen *> screens = QGuiApplication::screens();
+    for (QScreen *screen : screens) {
+        if (screen && screen->name() == name) {
+            return screen;
+        }
+    }
+    return nullptr;
+}
+
+// Returns the screen that owns the largest part of rect. screenAt() only checks
+// the center point, which can fall into the gap between two monitors.
+QScreen *screenForWindowRect(const QRect &rect)
+{
+    QScreen *best = nullptr;
+    qint64 bestArea = 0;
+    const QList<QScreen *> screens = QGuiApplication::screens();
+    for (QScreen *screen : screens) {
+        if (!screen) {
+            continue;
+        }
+        const QRect intersection = rect.intersected(screen->geometry());
+        const qint64 area = static_cast<qint64>(intersection.width())
+            * static_cast<qint64>(intersection.height());
+        if (area > bestArea) {
+            bestArea = area;
+            best = screen;
+        }
+    }
+    if (best) {
+        return best;
+    }
+    return QGuiApplication::screenAt(rect.center());
+}
+
+bool jsonPoint(const QJsonObject &object, QPoint *point)
+{
+    if (!point) {
+        return false;
+    }
+    const QJsonValue x = object.value(QStringLiteral("x"));
+    const QJsonValue y = object.value(QStringLiteral("y"));
+    if (!x.isDouble() || !y.isDouble()) {
+        return false;
+    }
+    *point = QPoint(x.toInt(), y.toInt());
+    return true;
+}
+
+QPoint clampPositionToAvailable(const QPoint &position, const QSize &size, const QRect &available)
+{
+    if (!available.isValid()) {
+        return position;
+    }
+    const int width = qMin(qMax(1, size.width()), available.width());
+    const int height = qMin(qMax(1, size.height()), available.height());
+    const int maxX = available.left() + available.width() - width;
+    const int maxY = available.top() + available.height() - height;
+    return QPoint(qBound(available.left(), position.x(), maxX),
+                  qBound(available.top(), position.y(), maxY));
+}
+
 Qt::WindowFlags baseViewFlags(bool resizable)
 {
     Qt::WindowFlags flags = Qt::Window | Qt::FramelessWindowHint | Qt::WindowCloseButtonHint;
@@ -660,6 +726,7 @@ void TodoApp::initialize()
     ensureSeedData();
     createTray();
     setupLauncherVisibilityTracking();
+    setupScreenTopologyTracking();
 
     const QStringList args = QCoreApplication::arguments();
     handleInitialLaunch(args);
@@ -1534,6 +1601,14 @@ QString TodoApp::createNewNote(bool discardIfEmptyOnHide)
     note.insert(QStringLiteral("title"), title);
     note.insert(QStringLiteral("todos"), QJsonArray());
     note.insert(QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), pos.x()}, {QStringLiteral("y"), pos.y()}});
+    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QRect available = screen->availableGeometry();
+        note.insert(QStringLiteral("screenName"), screen->name());
+        note.insert(QStringLiteral("screenOffset"), QJsonObject{
+            {QStringLiteral("x"), pos.x() - available.x()},
+            {QStringLiteral("y"), pos.y() - available.y()}
+        });
+    }
     note.insert(QStringLiteral("size"), QJsonObject{{QStringLiteral("width"), 280}, {QStringLiteral("height"), 400}});
     note.insert(QStringLiteral("visible"), true);
     note.insert(QStringLiteral("windowLayer"), QStringLiteral("normal"));
@@ -1878,16 +1953,17 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     note = noteById(noteId);
 
     const QJsonObject size = note.value(QStringLiteral("size")).toObject();
-    const QJsonObject position = note.value(QStringLiteral("position")).toObject();
+    const QSize noteSize(size.value(QStringLiteral("width")).toInt(280),
+                         size.value(QStringLiteral("height")).toInt(400));
     QQuickView *view = createView(QUrl(QStringLiteral("qrc:/NoteWindow.qml")),
-                                  QSize(size.value(QStringLiteral("width")).toInt(280), size.value(QStringLiteral("height")).toInt(400)),
+                                  noteSize,
                                   QSize(240, 200), true, true);
     auto *controller = new NoteController(this, noteId, view);
     view->rootContext()->setContextProperty(QStringLiteral("noteController"), controller);
     view->rootContext()->setContextProperty(QStringLiteral("app"), this);
     view->setSource(QUrl(QStringLiteral("qrc:/NoteWindow.qml")));
-    view->setPosition(position.value(QStringLiteral("x")).toInt(defaultNotePosition().x()),
-                      position.value(QStringLiteral("y")).toInt(defaultNotePosition().y()));
+    const QPoint restoredPosition = restoredNotePosition(note, noteSize);
+    view->setPosition(restoredPosition);
 
     connect(view, &QQuickView::widthChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
     connect(view, &QQuickView::heightChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
@@ -1904,6 +1980,8 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
         }
         m_noteViews.remove(noteId);
         m_noteControllers.remove(noteId);
+        m_lastNoteScreenNames.remove(noteId);
+        m_lastNoteScreenOffsets.remove(noteId);
         emit notesChanged();
     });
 
@@ -1914,6 +1992,21 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     // dock entry for this otherwise-normal desktop note window.
     scheduleNoteWindowManagerState(view, noteWindowLayer(noteId));
     view->show();
+    if (QScreen *screen = screenForWindowRect(QRect(view->position(), view->size()))) {
+        m_lastNoteScreenNames.insert(noteId, screen->name());
+        m_lastNoteScreenOffsets.insert(noteId,
+                                       view->position() - screen->availableGeometry().topLeft());
+    }
+    const QJsonObject savedPosition = note.value(QStringLiteral("position")).toObject();
+    const bool hasScreenOwnership = !note.value(QStringLiteral("screenName")).toString().isEmpty();
+    const bool legacyPositionWasCorrected = !hasScreenOwnership
+        && (savedPosition.value(QStringLiteral("x")).toInt() != restoredPosition.x()
+            || savedPosition.value(QStringLiteral("y")).toInt() != restoredPosition.y());
+    if (hasScreenOwnership || legacyPositionWasCorrected) {
+        // Persist the clamped position/size and the screen ownership once the
+        // window is mapped, so the next launch starts from a consistent state.
+        scheduleNoteGeometrySave(noteId, view);
+    }
     scheduleWindowIconPublish(view);
     scheduleNoteWindowManagerState(view, noteWindowLayer(noteId));
     applyNoteWindowLayer(noteId, true);
@@ -2670,6 +2763,193 @@ QVariantMap TodoApp::cursorPosition() const
     };
 }
 
+void TodoApp::setupScreenTopologyTracking()
+{
+    if (!m_screenTopologyRefreshTimer) {
+        m_screenTopologyRefreshTimer = new QTimer(this);
+        m_screenTopologyRefreshTimer->setSingleShot(true);
+        // Display reconfiguration usually produces a burst of geometry events.
+        // Wait until the layout settles before moving any note.
+        m_screenTopologyRefreshTimer->setInterval(500);
+        connect(m_screenTopologyRefreshTimer, &QTimer::timeout,
+                this, &TodoApp::refreshNoteWindowsForScreens);
+    }
+
+    connect(qGuiApp, &QGuiApplication::screenAdded,
+            this, [this](QScreen *screen) {
+                trackScreenTopology(screen);
+                scheduleScreenTopologyRefresh();
+            });
+    connect(qGuiApp, &QGuiApplication::screenRemoved,
+            this, [this](QScreen *) { scheduleScreenTopologyRefresh(); });
+    connect(qGuiApp, &QGuiApplication::primaryScreenChanged,
+            this, [this](QScreen *) { scheduleScreenTopologyRefresh(); });
+
+    for (QScreen *screen : QGuiApplication::screens()) {
+        trackScreenTopology(screen);
+    }
+}
+
+void TodoApp::trackScreenTopology(QScreen *screen)
+{
+    if (!screen) {
+        return;
+    }
+    connect(screen, &QScreen::geometryChanged,
+            this, [this](const QRect &) { scheduleScreenTopologyRefresh(); });
+    connect(screen, &QScreen::availableGeometryChanged,
+            this, [this](const QRect &) { scheduleScreenTopologyRefresh(); });
+}
+
+void TodoApp::scheduleScreenTopologyRefresh()
+{
+    if (!m_screenTopologyRefreshTimer) {
+        return;
+    }
+    // A window manager may move windows while the layout is being rebuilt.
+    // Do not let those transient x/y changes overwrite the screen a note
+    // actually belongs to; refreshNoteWindowsForScreens() resolves it first.
+    m_screenTopologyChangePending = true;
+    m_screenTopologyRefreshTimer->start();
+}
+
+void TodoApp::refreshNoteWindowsForScreens()
+{
+    m_screenTopologyChangePending = false;
+    for (auto it = m_noteViews.cbegin(); it != m_noteViews.cend(); ++it) {
+        QQuickView *view = it.value();
+        if (!view) {
+            continue;
+        }
+        const QJsonObject note = noteById(it.key());
+        if (note.isEmpty()) {
+            continue;
+        }
+
+        const QSize windowSize = view->size();
+        const QString savedScreenName = note.value(QStringLiteral("screenName")).toString();
+        QPoint savedPosition;
+        QPoint savedOffset;
+        const bool hasPosition = jsonPoint(note.value(QStringLiteral("position")).toObject(), &savedPosition);
+        const bool hasOffset = jsonPoint(note.value(QStringLiteral("screenOffset")).toObject(), &savedOffset);
+
+        QScreen *target = screenByName(savedScreenName);
+        if (!target && savedScreenName.isEmpty()) {
+            // Data written before screen ownership was tracked has no persisted
+            // target yet. Use the in-memory snapshot taken before this layout
+            // change so a hotplug/resume does not move a legacy note to another
+            // monitor; without a snapshot, only rescue an unreachable note.
+            QScreen *tracked = screenByName(m_lastNoteScreenNames.value(it.key()));
+            if (tracked && m_lastNoteScreenOffsets.contains(it.key())) {
+                const QPoint desired = clampedNotePosition(
+                    tracked->availableGeometry().topLeft()
+                        + m_lastNoteScreenOffsets.value(it.key()),
+                    windowSize,
+                    tracked);
+                const QScreen *current = screenForWindowRect(QRect(view->position(), windowSize));
+                if (current != tracked || view->position() != desired) {
+                    qInfo().noquote() << "Note placement: restoring legacy note" << it.key()
+                                      << "to tracked screen" << tracked->name()
+                                      << "at" << desired;
+                    view->setPosition(desired);
+                }
+            } else if (hasPosition && !screenForWindowRect(QRect(savedPosition, windowSize))) {
+                if (QScreen *primary = QGuiApplication::primaryScreen()) {
+                    const QPoint desired = clampedNotePosition(
+                        defaultNotePositionOnScreen(primary, windowSize), windowSize, primary);
+                    if (view->position() != desired) {
+                        view->setPosition(desired);
+                    }
+                }
+            }
+            continue;
+        }
+        if (!target) {
+            target = QGuiApplication::primaryScreen();
+        }
+        if (!target) {
+            continue;
+        }
+
+        QPoint desired;
+        if (hasOffset) {
+            desired = target->availableGeometry().topLeft() + savedOffset;
+        } else if (hasPosition) {
+            desired = savedPosition;
+        } else {
+            desired = defaultNotePositionOnScreen(target, windowSize);
+        }
+        desired = clampedNotePosition(desired, windowSize, target);
+
+        const QScreen *current = screenForWindowRect(QRect(view->position(), windowSize));
+        if (current != target || view->position() != desired) {
+            qInfo().noquote() << "Note placement: restoring note" << it.key()
+                              << "to screen" << target->name()
+                              << "at" << desired
+                              << "(was" << view->position()
+                              << "on" << (current ? current->name() : QStringLiteral("<none>"))
+                              << ")";
+            view->setPosition(desired);
+        }
+    }
+}
+
+QPoint TodoApp::restoredNotePosition(const QJsonObject &note, const QSize &size) const
+{
+    const QString savedScreenName = note.value(QStringLiteral("screenName")).toString();
+    QPoint savedPosition;
+    QPoint savedOffset;
+    const bool hasPosition = jsonPoint(note.value(QStringLiteral("position")).toObject(), &savedPosition);
+    const bool hasOffset = jsonPoint(note.value(QStringLiteral("screenOffset")).toObject(), &savedOffset);
+
+    QScreen *target = screenByName(savedScreenName);
+    if (!target && savedScreenName.isEmpty() && hasPosition) {
+        // Legacy note: keep its absolute position while it is still reachable.
+        if (QScreen *current = screenForWindowRect(QRect(savedPosition, size))) {
+            return clampedNotePosition(savedPosition, size, current);
+        }
+    }
+
+    if (!target) {
+        target = QGuiApplication::primaryScreen();
+    }
+    if (!target) {
+        return hasPosition ? savedPosition : defaultNotePosition();
+    }
+
+    QPoint desired;
+    if (hasOffset) {
+        desired = target->availableGeometry().topLeft() + savedOffset;
+    } else if (hasPosition) {
+        desired = savedPosition;
+    } else {
+        desired = defaultNotePositionOnScreen(target, size);
+    }
+    return clampedNotePosition(desired, size, target);
+}
+
+QPoint TodoApp::defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const
+{
+    if (!screen) {
+        return defaultNotePosition();
+    }
+    const QRect available = screen->availableGeometry();
+    const QSize effectiveSize(qMin(size.width(), available.width()),
+                               qMin(size.height(), available.height()));
+    return clampPositionToAvailable(
+        QPoint(available.right() - effectiveSize.width() - 20, available.top() + 20),
+        size,
+        available);
+}
+
+QPoint TodoApp::clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const
+{
+    if (!screen) {
+        return position;
+    }
+    return clampPositionToAvailable(position, size, screen->availableGeometry());
+}
+
 void TodoApp::scheduleNoteGeometrySave(const QString &noteId, QQuickView *view)
 {
     if (noteId.isEmpty() || !view) {
@@ -2703,10 +2983,43 @@ void TodoApp::saveNoteGeometry(const QString &noteId, const QQuickView *view)
 
     const QJsonObject currentSize = note.value(QStringLiteral("size")).toObject();
     const QJsonObject currentPosition = note.value(QStringLiteral("position")).toObject();
-    if (currentSize.value(QStringLiteral("width")).toInt() == view->width()
+
+    const QRect windowGeometry(view->x(), view->y(), view->width(), view->height());
+    QScreen *screen = screenForWindowRect(windowGeometry);
+    if (!screen) {
+        screen = view->screen();
+    }
+    if (!screen) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    const QString screenName = screen ? screen->name() : QString();
+    const QRect available = screen ? screen->availableGeometry() : QRect();
+    const QPoint screenOffset = available.isValid()
+        ? QPoint(view->x() - available.x(), view->y() - available.y())
+        : QPoint();
+    QPoint currentOffset;
+    const bool hasCurrentOffset = jsonPoint(note.value(QStringLiteral("screenOffset")).toObject(), &currentOffset);
+    if (!screenName.isEmpty() && available.isValid()) {
+        // In-memory only: lets a legacy note (no persisted screen ownership)
+        // survive a hotplug or resume without guessing permanently.
+        m_lastNoteScreenNames.insert(noteId, screenName);
+        m_lastNoteScreenOffsets.insert(noteId, screenOffset);
+    }
+    const bool hadScreenOwnership = !note.value(QStringLiteral("screenName")).toString().isEmpty();
+    const bool screenUnchanged = !screenName.isEmpty()
+        && note.value(QStringLiteral("screenName")).toString() == screenName
+        && hasCurrentOffset
+        && currentOffset == screenOffset;
+    const bool geometryUnchanged = currentSize.value(QStringLiteral("width")).toInt() == view->width()
         && currentSize.value(QStringLiteral("height")).toInt() == view->height()
         && currentPosition.value(QStringLiteral("x")).toInt() == view->x()
-        && currentPosition.value(QStringLiteral("y")).toInt() == view->y()) {
+        && currentPosition.value(QStringLiteral("y")).toInt() == view->y();
+
+    // A legacy note (no screen ownership yet) must not gain ownership merely
+    // because it is hidden: its current screen may already be the wrong one.
+    // Only a real geometry change proves where the user wants the note.
+    if (geometryUnchanged
+        && (screenUnchanged || !hadScreenOwnership || m_screenTopologyChangePending)) {
         return;
     }
 
@@ -2719,6 +3032,15 @@ void TodoApp::saveNoteGeometry(const QString &noteId, const QQuickView *view)
         {QStringLiteral("x"), view->x()},
         {QStringLiteral("y"), view->y()}
     });
+    if (!screenName.isEmpty() && !m_screenTopologyChangePending) {
+        patch.insert(QStringLiteral("screenName"), screenName);
+        if (available.isValid()) {
+            patch.insert(QStringLiteral("screenOffset"), QJsonObject{
+                {QStringLiteral("x"), screenOffset.x()},
+                {QStringLiteral("y"), screenOffset.y()}
+            });
+        }
+    }
     updateNote(noteId, patch);
 }
 
@@ -3195,7 +3517,7 @@ void TodoApp::ensureSeedData()
             {QStringLiteral("priority"), tip.second}
         });
     }
-    m_notes.append(QJsonObject{
+    QJsonObject seedNote{
         {QStringLiteral("id"), QString::number(QDateTime::currentMSecsSinceEpoch())},
         {QStringLiteral("title"), QStringLiteral("待办使用技巧")},
         {QStringLiteral("todos"), todos},
@@ -3205,7 +3527,16 @@ void TodoApp::ensureSeedData()
         {QStringLiteral("windowLayer"), QStringLiteral("normal")},
         {QStringLiteral("createdDate"), isoNow()},
         {QStringLiteral("updatedDate"), isoNow()}
-    });
+    };
+    if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QRect available = screen->availableGeometry();
+        seedNote.insert(QStringLiteral("screenName"), screen->name());
+        seedNote.insert(QStringLiteral("screenOffset"), QJsonObject{
+            {QStringLiteral("x"), pos.x() - available.x()},
+            {QStringLiteral("y"), pos.y() - available.y()}
+        });
+    }
+    m_notes.append(seedNote);
     saveNotes();
 }
 

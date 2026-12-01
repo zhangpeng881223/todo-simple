@@ -19,6 +19,7 @@
 class NoteController;
 class QFileSystemWatcher;
 class QMenu;
+class QScreen;
 class QTimer;
 class QWindow;
 class TelemetryService;
@@ -166,6 +167,13 @@ private:
     void applyNoteWindowLayer(const QString &noteId, bool activate);
     void scheduleNoteGeometrySave(const QString &noteId, QQuickView *view);
     void saveNoteGeometry(const QString &noteId, const QQuickView *view);
+    void setupScreenTopologyTracking();
+    void trackScreenTopology(QScreen *screen);
+    void scheduleScreenTopologyRefresh();
+    void refreshNoteWindowsForScreens();
+    QPoint restoredNotePosition(const QJsonObject &note, const QSize &size) const;
+    QPoint defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const;
+    QPoint clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const;
     void syncDtkPalette();
     bool effectiveDarkTheme() const;
     void syncSettingFromDtkPalette(Dtk::Gui::DGuiApplicationHelper::ColorType paletteType);
@@ -211,6 +219,10 @@ private:
     QHash<QString, QPointer<QQuickView>> m_noteViews;
     QHash<QString, QPointer<NoteController>> m_noteControllers;
     QHash<QString, QPointer<QTimer>> m_noteGeometrySaveTimers;
+    QHash<QString, QString> m_lastNoteScreenNames;
+    QHash<QString, QPoint> m_lastNoteScreenOffsets;
+    QPointer<QTimer> m_screenTopologyRefreshTimer;
+    bool m_screenTopologyChangePending = false;
     QPointer<QWindow> m_listWindow;
     QPointer<QQmlEngine> m_listEngine;
     QPointer<QQuickView> m_effectsTestView;
