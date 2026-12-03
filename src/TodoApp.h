@@ -142,6 +142,16 @@ private slots:
     void handleLauncherVisibleChanged(bool visible);
 
 private:
+    struct NoteScreenSnapshot {
+        QString name;
+        QString role;
+        QString side;
+        QString identity;
+        int slot = -1;
+        int sideSlot = -1;
+        QPoint offset;
+    };
+
     QQuickView *createView(const QUrl &source, const QSize &size, const QSize &minSize, bool transparent, bool resizable);
     void publishWindowIcon(QWindow *window) const;
     void scheduleWindowIconPublish(QWindow *window) const;
@@ -171,6 +181,8 @@ private:
     void trackScreenTopology(QScreen *screen);
     void scheduleScreenTopologyRefresh();
     void refreshNoteWindowsForScreens();
+    QScreen *targetScreenForNote(const QJsonObject &note, const NoteScreenSnapshot *snapshot) const;
+    void updateNoteScreenSnapshot(const QString &noteId, QScreen *screen, const QPoint &position);
     QPoint restoredNotePosition(const QJsonObject &note, const QSize &size) const;
     QPoint defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const;
     QPoint clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const;
@@ -219,8 +231,7 @@ private:
     QHash<QString, QPointer<QQuickView>> m_noteViews;
     QHash<QString, QPointer<NoteController>> m_noteControllers;
     QHash<QString, QPointer<QTimer>> m_noteGeometrySaveTimers;
-    QHash<QString, QString> m_lastNoteScreenNames;
-    QHash<QString, QPoint> m_lastNoteScreenOffsets;
+    QHash<QString, NoteScreenSnapshot> m_lastNoteScreens;
     QPointer<QTimer> m_screenTopologyRefreshTimer;
     bool m_screenTopologyChangePending = false;
     QPointer<QWindow> m_listWindow;
