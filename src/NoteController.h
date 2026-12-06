@@ -44,6 +44,7 @@ public:
     Q_INVOKABLE void moveTodo(int from, int to);
     Q_INVOKABLE void moveTodoById(const QString &todoId, int toDisplayIndex);
     Q_INVOKABLE void hide();
+    Q_INVOKABLE void beginUserMove();
     Q_INVOKABLE QString summarizeToday();
     Q_INVOKABLE void resetSummaryTemplate();
     Q_INVOKABLE void cycleWindowLayer();

@@ -502,7 +502,12 @@ Item {
                 DragHandler {
                     target: null
                     acceptedButtons: Qt.LeftButton
-                    onActiveChanged: if (active && root.hostWindow) root.hostWindow.startSystemMove()
+                    onActiveChanged: {
+                        if (active && root.hostWindow) {
+                            noteController.beginUserMove()
+                            root.hostWindow.startSystemMove()
+                        }
+                    }
                 }
 
                 TextField {
@@ -1140,7 +1145,12 @@ Item {
             DragHandler {
                 target: null
                 acceptedButtons: Qt.LeftButton
-                onActiveChanged: if (active && root.hostWindow) root.hostWindow.startSystemResize(Qt.BottomEdge | Qt.RightEdge)
+                onActiveChanged: {
+                    if (active && root.hostWindow) {
+                        noteController.beginUserMove()
+                        root.hostWindow.startSystemResize(Qt.BottomEdge | Qt.RightEdge)
+                    }
+                }
             }
         }
     }

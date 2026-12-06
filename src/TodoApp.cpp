@@ -2063,6 +2063,15 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     connect(view, &QQuickView::heightChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
     connect(view, &QQuickView::xChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
     connect(view, &QQuickView::yChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
+    connect(view, &QQuickView::screenChanged, this, [this, noteId]() {
+        // A monitor hotplug can make the window manager drop the note on
+        // another screen. Re-apply the stored placement instead of treating
+        // that transient move as the user's choice.
+        if (m_noteUserGeometryUntil.value(noteId, 0) >= QDateTime::currentMSecsSinceEpoch()) {
+            return;
+        }
+        scheduleScreenTopologyRefresh();
+    });
     connect(view, &QWindow::visibleChanged, this, [this, noteId, view](bool visible) {
         if (!visible) {
             saveNoteGeometry(noteId, view);
@@ -2075,6 +2084,7 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
         m_noteViews.remove(noteId);
         m_noteControllers.remove(noteId);
         m_lastNoteScreens.remove(noteId);
+        m_noteUserGeometryUntil.remove(noteId);
         emit notesChanged();
     });
 
@@ -2890,10 +2900,6 @@ void TodoApp::scheduleScreenTopologyRefresh()
     if (!m_screenTopologyRefreshTimer) {
         return;
     }
-    // A window manager may move windows while the layout is being rebuilt.
-    // Do not let those transient x/y changes overwrite the screen a note
-    // actually belongs to; refreshNoteWindowsForScreens() resolves it first.
-    m_screenTopologyChangePending = true;
     m_screenTopologyRefreshTimer->start();
 }
 
@@ -3210,7 +3216,7 @@ QPoint TodoApp::restoredNotePosition(const QJsonObject &note, const QSize &size)
 
 void TodoApp::refreshNoteWindowsForScreens()
 {
-    m_screenTopologyChangePending = false;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     for (auto it = m_noteViews.cbegin(); it != m_noteViews.cend(); ++it) {
         QQuickView *view = it.value();
         if (!view) {
@@ -3218,6 +3224,9 @@ void TodoApp::refreshNoteWindowsForScreens()
         }
         const QJsonObject note = noteById(it.key());
         if (note.isEmpty()) {
+            continue;
+        }
+        if (m_noteUserGeometryUntil.value(it.key(), 0) >= now) {
             continue;
         }
 
@@ -3291,6 +3300,17 @@ QPoint TodoApp::clampedNotePosition(const QPoint &position, const QSize &size, Q
     return clampPositionToAvailable(position, size, screen->availableGeometry());
 }
 
+void TodoApp::noteMoveStarted(const QString &noteId)
+{
+    if (noteId.isEmpty()) {
+        return;
+    }
+    // The drag/resize currently in progress is explicit user intent. Keep a
+    // short window so the debounced geometry save is accepted even if the
+    // window manager finishes the move slightly after the pointer is released.
+    m_noteUserGeometryUntil.insert(noteId, QDateTime::currentMSecsSinceEpoch() + 10000);
+}
+
 void TodoApp::scheduleNoteGeometrySave(const QString &noteId, QQuickView *view)
 {
     if (noteId.isEmpty() || !view) {
@@ -3316,9 +3336,11 @@ void TodoApp::saveNoteGeometry(const QString &noteId, const QQuickView *view)
     if (noteId.isEmpty() || !view) {
         return;
     }
-    // Display reconfiguration may move the window through transient positions.
-    // Wait for refreshNoteWindowsForScreens() to finish before persisting.
-    if (m_screenTopologyChangePending) {
+    // Only an explicit user drag/resize may update the stored placement.
+    // Window-manager moves caused by monitor hotplug must never rewrite the
+    // screen role or anchor; they are transient and are corrected below.
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_noteUserGeometryUntil.value(noteId, 0) < now) {
         return;
     }
 

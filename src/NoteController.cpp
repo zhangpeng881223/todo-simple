@@ -297,6 +297,11 @@ void NoteController::hide()
     m_app->hideNote(m_noteId);
 }
 
+void NoteController::beginUserMove()
+{
+    m_app->noteMoveStarted(m_noteId);
+}
+
 QString NoteController::summarizeToday()
 {
     return m_app->summarizeDesktopNote(m_noteId);

@@ -112,6 +112,7 @@ public:
     // Q_INVOKABLE void showEventEditor(const QVariantMap &eventData);
     Q_INVOKABLE void closeWindow(QWindow *window);
     Q_INVOKABLE void updateSetting(const QString &key, const QVariant &value);
+    void noteMoveStarted(const QString &noteId);
     Q_INVOKABLE QString exportData();
     Q_INVOKABLE QString importData();
     Q_INVOKABLE QString openStoragePath();
@@ -236,8 +237,8 @@ private:
     QHash<QString, QPointer<NoteController>> m_noteControllers;
     QHash<QString, QPointer<QTimer>> m_noteGeometrySaveTimers;
     QHash<QString, NoteScreenSnapshot> m_lastNoteScreens;
+    QHash<QString, qint64> m_noteUserGeometryUntil;
     QPointer<QTimer> m_screenTopologyRefreshTimer;
-    bool m_screenTopologyChangePending = false;
     QPointer<QWindow> m_listWindow;
     QPointer<QQmlEngine> m_listEngine;
     QPointer<QQuickView> m_effectsTestView;
