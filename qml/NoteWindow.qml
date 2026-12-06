@@ -1147,7 +1147,7 @@ Item {
                 acceptedButtons: Qt.LeftButton
                 onActiveChanged: {
                     if (active && root.hostWindow) {
-                        noteController.beginUserMove()
+                        noteController.beginUserResize()
                         root.hostWindow.startSystemResize(Qt.BottomEdge | Qt.RightEdge)
                     }
                 }

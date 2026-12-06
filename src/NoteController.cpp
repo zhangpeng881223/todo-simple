@@ -302,6 +302,11 @@ void NoteController::beginUserMove()
     m_app->noteMoveStarted(m_noteId);
 }
 
+void NoteController::beginUserResize()
+{
+    m_app->noteResizeStarted(m_noteId);
+}
+
 QString NoteController::summarizeToday()
 {
     return m_app->summarizeDesktopNote(m_noteId);

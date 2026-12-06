@@ -113,6 +113,7 @@ public:
     Q_INVOKABLE void closeWindow(QWindow *window);
     Q_INVOKABLE void updateSetting(const QString &key, const QVariant &value);
     void noteMoveStarted(const QString &noteId);
+    void noteResizeStarted(const QString &noteId);
     Q_INVOKABLE QString exportData();
     Q_INVOKABLE QString importData();
     Q_INVOKABLE QString openStoragePath();
@@ -153,6 +154,11 @@ private:
         QPoint offset;
     };
 
+    struct NoteDisplayLayout {
+        QPoint position;
+        QSize size;
+    };
+
     QQuickView *createView(const QUrl &source, const QSize &size, const QSize &minSize, bool transparent, bool resizable);
     void publishWindowIcon(QWindow *window) const;
     void scheduleWindowIconPublish(QWindow *window) const;
@@ -187,6 +193,7 @@ private:
     QJsonObject placementObjectForPosition(QScreen *screen, const QPoint &position, const QSize &size) const;
     QPoint positionForPlacement(const QJsonObject &placement, QScreen *screen, const QSize &size) const;
     QPoint legacyMigratedPosition(QScreen *screen, const QJsonObject &note, const QSize &size) const;
+    NoteDisplayLayout effectiveNoteLayout(QScreen *screen, const QPoint &desiredPosition, const QSize &preferredSize) const;
     QJsonObject migrateNotePlacement(const QString &noteId, const QJsonObject &note, const QSize &size);
     QPoint restoredNotePosition(const QJsonObject &note, const QSize &size) const;
     QPoint defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const;
@@ -238,6 +245,7 @@ private:
     QHash<QString, QPointer<QTimer>> m_noteGeometrySaveTimers;
     QHash<QString, NoteScreenSnapshot> m_lastNoteScreens;
     QHash<QString, qint64> m_noteUserGeometryUntil;
+    QHash<QString, qint64> m_noteUserResizeUntil;
     QPointer<QTimer> m_screenTopologyRefreshTimer;
     QPointer<QWindow> m_listWindow;
     QPointer<QQmlEngine> m_listEngine;
