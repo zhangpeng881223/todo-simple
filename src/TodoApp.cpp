@@ -94,8 +94,8 @@ constexpr int TelemetryHeartbeatIntervalMs = 10 * 60 * 1000;
 constexpr int NotePlacementVersion = 2;
 constexpr int NotePlacementMargin = 20;
 constexpr int OrganizerReserveWidth = 500;
-constexpr int OrganizerReserveHeight = 350;
-constexpr int OrganizerReserveGap = 12;
+constexpr int OrganizerReserveHeight = 322;
+constexpr int OrganizerReserveGap = 8;
 constexpr int NoteMinimumHeight = 200;
 const char DiscardIfEmptyOnHideKey[] = "discardIfEmptyOnHide";
 
@@ -468,13 +468,120 @@ QRect x11WorkArea()
     if (!display) {
         return QRect();
     }
-    const Atom workAreaAtom = XInternAtom(display, "_NET_WORKAREA", False);
+    const Window root = DefaultRootWindow(display);
+    XWindowAttributes rootAttributes;
+    if (!XGetWindowAttributes(display, root, &rootAttributes)) {
+        XCloseDisplay(display);
+        return QRect();
+    }
+    const int rootWidth = rootAttributes.width;
+    const int rootHeight = rootAttributes.height;
+    QRect area(0, 0, rootWidth, rootHeight);
+
+    const Atom clientListAtom = XInternAtom(display, "_NET_CLIENT_LIST", False);
+    const Atom strutPartialAtom = XInternAtom(display, "_NET_WM_STRUT_PARTIAL", False);
+    const Atom strutAtom = XInternAtom(display, "_NET_WM_STRUT", False);
+
+    auto applyStruts = [&area, rootWidth, rootHeight](unsigned long left,
+                                                      unsigned long right,
+                                                      unsigned long top,
+                                                      unsigned long bottom) {
+        if (left > 0) {
+            area.setLeft(qMax(area.left(), static_cast<int>(left)));
+        }
+        if (right > 0) {
+            area.setRight(qMin(area.right(), rootWidth - 1 - static_cast<int>(right)));
+        }
+        if (top > 0) {
+            area.setTop(qMax(area.top(), static_cast<int>(top)));
+        }
+        if (bottom > 0) {
+            area.setBottom(qMin(area.bottom(), rootHeight - 1 - static_cast<int>(bottom)));
+        }
+    };
+
+    auto readStruts = [&](Window window, Atom atom, int expected) {
+        Atom actualType = None;
+        int actualFormat = 0;
+        unsigned long count = 0;
+        unsigned long bytesAfter = 0;
+        unsigned char *data = nullptr;
+        bool applied = false;
+        if (XGetWindowProperty(display,
+                               window,
+                               atom,
+                               0,
+                               expected,
+                               False,
+                               XA_CARDINAL,
+                               &actualType,
+                               &actualFormat,
+                               &count,
+                               &bytesAfter,
+                               &data) == Success
+            && data
+            && actualType == XA_CARDINAL
+            && actualFormat == 32
+            && count >= 4) {
+            const unsigned long *values = reinterpret_cast<const unsigned long *>(data);
+            applyStruts(values[0], values[1], values[2], values[3]);
+            applied = true;
+        }
+        if (data) {
+            XFree(data);
+        }
+        return applied;
+    };
+
     Atom actualType = None;
     int actualFormat = 0;
     unsigned long count = 0;
     unsigned long bytesAfter = 0;
     unsigned char *data = nullptr;
-    QRect result;
+    if (XGetWindowProperty(display,
+                           root,
+                           clientListAtom,
+                           0,
+                           4096,
+                           False,
+                           XA_WINDOW,
+                           &actualType,
+                           &actualFormat,
+                           &count,
+                           &bytesAfter,
+                           &data) == Success
+        && data
+        && actualType == XA_WINDOW
+        && actualFormat == 32) {
+        const Window *clients = reinterpret_cast<const Window *>(data);
+        for (unsigned long i = 0; i < count; ++i) {
+            if (readStruts(clients[i], strutPartialAtom, 12)) {
+                continue;
+            }
+            readStruts(clients[i], strutAtom, 4);
+        }
+    }
+    if (data) {
+        XFree(data);
+    }
+    XCloseDisplay(display);
+
+    if (area != QRect(0, 0, rootWidth, rootHeight)) {
+        return area;
+    }
+
+    // Fallback to the WM-provided work area when no dock strut was found.
+    display = XOpenDisplay(nullptr);
+    if (!display) {
+        return area;
+    }
+    const Atom workAreaAtom = XInternAtom(display, "_NET_WORKAREA", False);
+    actualType = None;
+    actualFormat = 0;
+    count = 0;
+    bytesAfter = 0;
+    data = nullptr;
+    QRect fallback;
     if (XGetWindowProperty(display,
                            DefaultRootWindow(display),
                            workAreaAtom,
@@ -490,16 +597,16 @@ QRect x11WorkArea()
         && data
         && count >= 4) {
         const unsigned long *values = reinterpret_cast<const unsigned long *>(data);
-        result = QRect(static_cast<int>(values[0]),
-                       static_cast<int>(values[1]),
-                       static_cast<int>(values[2]),
-                       static_cast<int>(values[3]));
+        fallback = QRect(static_cast<int>(values[0]),
+                         static_cast<int>(values[1]),
+                         static_cast<int>(values[2]),
+                         static_cast<int>(values[3]));
     }
     if (data) {
         XFree(data);
     }
     XCloseDisplay(display);
-    return result;
+    return fallback.isValid() ? fallback : area;
 }
 
 // Qt's QScreen::availableGeometry() does not reflect the DDE panel strut on
