@@ -18,3 +18,7 @@ tune-260606/
 !qml/assets/xiaou-todo-app-icon.png
 !qml/assets/app-icons/
 !qml/assets/app-icons/*.png
+
+# 2.1.9 起把关键验证截图随版本归档
+!docs/screenshots/
+!docs/screenshots/*.png
