@@ -50,6 +50,7 @@
 #include <QQuickWindow>
 #include <QScreen>
 #include <QScopedValueRollback>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QSet>
@@ -91,11 +92,12 @@ constexpr double DarkThemeRightPanelOpacity = 0.26;
 constexpr double DarkThemeWallpaperBlur = 0.70;
 constexpr int DarkThemeMainAppearanceVersion = 4;
 constexpr int TelemetryHeartbeatIntervalMs = 10 * 60 * 1000;
-constexpr int NotePlacementVersion = 2;
+constexpr int NotePlacementVersion = 3;
 constexpr int NotePlacementMargin = 20;
-constexpr int OrganizerReserveWidth = 500;
-constexpr int OrganizerReserveHeight = 322;
+constexpr int OrganizerReserveWidth = 600;
+constexpr int OrganizerReserveHeight = 600;
 constexpr int OrganizerReserveGap = 8;
+constexpr int NoteMinimumWidth = 240;
 constexpr int NoteMinimumHeight = 200;
 const char DiscardIfEmptyOnHideKey[] = "discardIfEmptyOnHide";
 
@@ -397,6 +399,31 @@ QList<QScreen *> secondaryScreensForSide(QScreen *primary, const QString &side)
     return result;
 }
 
+QJsonObject screenOwnershipPatch(QScreen *screen, QScreen *primary)
+{
+    QJsonObject patch;
+    const QString role = screen
+        ? (screen == primary ? QStringLiteral("primary") : QStringLiteral("secondary"))
+        : QStringLiteral("primary");
+    patch.insert(QStringLiteral("screenRole"), role);
+    patch.insert(QStringLiteral("screenName"), screen ? screen->name() : QString());
+    if (role == QStringLiteral("secondary") && primary) {
+        const QString side = screenSideFor(screen, primary);
+        const QList<QScreen *> secondaries = secondaryScreensSorted(primary);
+        const QList<QScreen *> sameSide = secondaryScreensForSide(primary, side);
+        patch.insert(QStringLiteral("screenSide"), side);
+        patch.insert(QStringLiteral("screenId"), screenIdentityFor(screen));
+        patch.insert(QStringLiteral("screenSlot"), secondaries.indexOf(screen));
+        patch.insert(QStringLiteral("screenSideSlot"), sameSide.indexOf(screen));
+    } else {
+        patch.insert(QStringLiteral("screenSide"), QString());
+        patch.insert(QStringLiteral("screenId"), QString());
+        patch.insert(QStringLiteral("screenSlot"), -1);
+        patch.insert(QStringLiteral("screenSideSlot"), -1);
+    }
+    return patch;
+}
+
 // Returns the screen that owns the largest part of rect. screenAt() only checks
 // the center point, which can fall into the gap between two monitors.
 QScreen *screenForWindowRect(const QRect &rect)
@@ -460,6 +487,12 @@ QRect organizerReserveRect(const QRect &available)
     const int width = qMin(OrganizerReserveWidth, available.width());
     const int height = qMin(OrganizerReserveHeight, available.height());
     return QRect(available.right() - width + 1, available.top(), width, height);
+}
+
+QString organizerConfigPath()
+{
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation))
+        .filePath(QStringLiteral("deepin/dde-desktop/ddplugin-organizer.conf"));
 }
 
 QRect x11WorkArea()
@@ -618,12 +651,14 @@ QRect screenWorkArea(QScreen *screen)
         return QRect();
     }
     const QRect logical = screen->geometry();
-    if (!logical.isValid()) {
-        return logical;
+    const QRect available = screen->availableGeometry();
+    const QRect base = available.isValid() ? available : logical;
+    if (!base.isValid()) {
+        return base;
     }
     const QRect work = x11WorkArea();
     if (!work.isValid()) {
-        return logical;
+        return base;
     }
     const qreal dpr = screen->devicePixelRatio() > 0.0 ? screen->devicePixelRatio() : 1.0;
     const QRect physical(logical.x(),
@@ -631,13 +666,14 @@ QRect screenWorkArea(QScreen *screen)
                          qRound(logical.width() * dpr),
                          qRound(logical.height() * dpr));
     if (!physical.intersects(work)) {
-        return logical;
+        return base;
     }
     const QRect intersection = physical.intersected(work);
-    return QRect(intersection.x(),
-                 intersection.y(),
-                 qMax(1, qRound(intersection.width() / dpr)),
-                 qMax(1, qRound(intersection.height() / dpr)));
+    const QRect strutArea(intersection.x(),
+                          intersection.y(),
+                          qMax(1, qRound(intersection.width() / dpr)),
+                          qMax(1, qRound(intersection.height() / dpr)));
+    return base.intersected(strutArea);
 }
 
 Qt::WindowFlags baseViewFlags(bool resizable)
@@ -1879,25 +1915,35 @@ QString TodoApp::createNewNote(bool discardIfEmptyOnHide)
     }
 
     const QString id = QString::number(QDateTime::currentMSecsSinceEpoch());
-    const QPoint pos = defaultNotePosition(120, 100);
+    const QSize noteSize(280, 400);
+    const QPoint requested = defaultNotePosition(120, 100);
     const QString title = generateDefaultNoteTitle();
     QJsonObject note;
     note.insert(QStringLiteral("id"), id);
     note.insert(QStringLiteral("title"), title);
     note.insert(QStringLiteral("todos"), QJsonArray());
-    note.insert(QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), pos.x()}, {QStringLiteral("y"), pos.y()}});
+    note.insert(QStringLiteral("size"), QJsonObject{{QStringLiteral("width"), noteSize.width()}, {QStringLiteral("height"), noteSize.height()}});
     if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const NoteResolvedLayout layout = resolveNoteLayout(screen, noteSize, requested);
         const QRect available = screenWorkArea(screen);
+        note.insert(QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), layout.position.x()}, {QStringLiteral("y"), layout.position.y()}});
+        note.insert(QStringLiteral("placement"), layout.placement);
         note.insert(QStringLiteral("screenRole"), QStringLiteral("primary"));
         note.insert(QStringLiteral("screenName"), screen->name());
         note.insert(QStringLiteral("screenOffset"), QJsonObject{
-            {QStringLiteral("x"), pos.x() - available.x()},
-            {QStringLiteral("y"), pos.y() - available.y()}
+            {QStringLiteral("x"), available.isValid() ? layout.position.x() - available.x() : layout.position.x()},
+            {QStringLiteral("y"), available.isValid() ? layout.position.y() - available.y() : layout.position.y()}
         });
-        note.insert(QStringLiteral("placement"),
-                    placementObjectForPosition(screen, pos, QSize(280, 400)));
+    } else {
+        note.insert(QStringLiteral("position"), QJsonObject{{QStringLiteral("x"), requested.x()}, {QStringLiteral("y"), requested.y()}});
+        note.insert(QStringLiteral("placement"), QJsonObject{
+            {QStringLiteral("version"), NotePlacementVersion},
+            {QStringLiteral("anchorX"), QStringLiteral("right")},
+            {QStringLiteral("marginX"), NotePlacementMargin},
+            {QStringLiteral("anchorY"), QStringLiteral("top")},
+            {QStringLiteral("marginY"), NotePlacementMargin}
+        });
     }
-    note.insert(QStringLiteral("size"), QJsonObject{{QStringLiteral("width"), 280}, {QStringLiteral("height"), 400}});
     note.insert(QStringLiteral("visible"), true);
     note.insert(QStringLiteral("windowLayer"), QStringLiteral("normal"));
     note.insert(QStringLiteral("createdDate"), isoNow());
@@ -2219,10 +2265,11 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     };
 
     setRequestedLayer(noteId);
-    if (m_noteViews.value(noteId)) {
-        m_noteViews.value(noteId)->show();
-        scheduleWindowIconPublish(m_noteViews.value(noteId));
-        scheduleNoteWindowManagerState(m_noteViews.value(noteId), noteWindowLayer(noteId));
+    if (QQuickView *existingView = m_noteViews.value(noteId)) {
+        applyNoteDisplayLayout(noteId, existingView);
+        existingView->show();
+        scheduleWindowIconPublish(existingView);
+        scheduleNoteWindowManagerState(existingView, noteWindowLayer(noteId));
         applyNoteWindowLayer(noteId, true);
         emit notesChanged();
         return;
@@ -2251,45 +2298,47 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     view->rootContext()->setContextProperty(QStringLiteral("noteController"), controller);
     view->rootContext()->setContextProperty(QStringLiteral("app"), this);
     view->setSource(QUrl(QStringLiteral("qrc:/NoteWindow.qml")));
-    const QPoint restoredPosition = restoredNotePosition(note, noteSize);
     QScreen *target = targetScreenForNote(note, nullptr);
-    if (!target) {
-        target = screenForWindowRect(QRect(restoredPosition, noteSize));
-    }
     if (!target) {
         target = QGuiApplication::primaryScreen();
     }
-    const NoteDisplayLayout layout = effectiveNoteLayout(target, restoredPosition, noteSize);
-    view->resize(layout.size);
-    view->setPosition(layout.position);
+    if (target) {
+        const QJsonObject placement = note.value(QStringLiteral("placement")).toObject();
+        QPoint requested = requestedPositionForPlacement(placement, target, noteSize);
+        if (placement.isEmpty()) {
+            requested = defaultNotePositionOnScreen(target, noteSize);
+        }
+        const NoteResolvedLayout layout = resolveNoteLayout(target, noteSize, requested, placement);
+        view->resize(layout.displaySize);
+        view->setPosition(layout.position);
+    }
 
-    connect(view, &QQuickView::widthChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
-    connect(view, &QQuickView::heightChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
-    connect(view, &QQuickView::xChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
-    connect(view, &QQuickView::yChanged, this, [this, noteId, view]() { scheduleNoteGeometrySave(noteId, view); });
+    connect(view, &QQuickView::widthChanged, this, [this, noteId, view]() { handleNoteGeometryChanged(noteId, view); });
+    connect(view, &QQuickView::heightChanged, this, [this, noteId, view]() { handleNoteGeometryChanged(noteId, view); });
+    connect(view, &QQuickView::xChanged, this, [this, noteId, view]() { handleNoteGeometryChanged(noteId, view); });
+    connect(view, &QQuickView::yChanged, this, [this, noteId, view]() { handleNoteGeometryChanged(noteId, view); });
     connect(view, &QQuickView::screenChanged, this, [this, noteId]() {
         // A monitor hotplug can make the window manager drop the note on
         // another screen. Re-apply the stored placement instead of treating
         // that transient move as the user's choice.
-        if (m_noteUserGeometryUntil.value(noteId, 0) >= QDateTime::currentMSecsSinceEpoch()) {
+        if (m_noteInteractions.value(noteId).active) {
             return;
         }
         scheduleScreenTopologyRefresh();
     });
-    connect(view, &QWindow::visibleChanged, this, [this, noteId, view](bool visible) {
-        if (!visible) {
-            saveNoteGeometry(noteId, view);
+    connect(view, &QWindow::visibleChanged, this, [this, noteId](bool visible) {
+        if (!visible && m_noteInteractions.value(noteId).active) {
+            commitNoteInteraction(noteId, true);
         }
     });
     connect(view, &QObject::destroyed, this, [this, noteId]() {
-        if (QTimer *timer = m_noteGeometrySaveTimers.take(noteId)) {
+        if (QTimer *timer = m_noteInteractionTimers.take(noteId)) {
             timer->deleteLater();
         }
+        m_noteInteractions.remove(noteId);
         m_noteViews.remove(noteId);
         m_noteControllers.remove(noteId);
         m_lastNoteScreens.remove(noteId);
-        m_noteUserGeometryUntil.remove(noteId);
-        m_noteUserResizeUntil.remove(noteId);
         emit notesChanged();
     });
 
@@ -2303,9 +2352,6 @@ void TodoApp::openNoteWithLayer(const QString &noteId, const QString &layer)
     if (QScreen *screen = screenForWindowRect(QRect(view->position(), view->size()))) {
         updateNoteScreenSnapshot(noteId, screen, view->position());
     }
-    // Persist the clamped position and the anchor-based placement once the
-    // window is mapped, so the next launch starts from a consistent state.
-    scheduleNoteGeometrySave(noteId, view);
     scheduleWindowIconPublish(view);
     scheduleNoteWindowManagerState(view, noteWindowLayer(noteId));
     applyNoteWindowLayer(noteId, true);
@@ -3087,6 +3133,29 @@ void TodoApp::setupScreenTopologyTracking()
     for (QScreen *screen : QGuiApplication::screens()) {
         trackScreenTopology(screen);
     }
+
+    if (!m_organizerWatcher) {
+        m_organizerWatcher = new QFileSystemWatcher(this);
+        connect(m_organizerWatcher, &QFileSystemWatcher::fileChanged,
+                this, [this](const QString &path) {
+                    if (QFile::exists(path)) {
+                        m_organizerWatcher->addPath(path);
+                    }
+                    scheduleScreenTopologyRefresh();
+                });
+        connect(m_organizerWatcher, &QFileSystemWatcher::directoryChanged,
+                this, [this](const QString &) {
+                    scheduleScreenTopologyRefresh();
+                });
+    }
+    const QString organizerPath = organizerConfigPath();
+    if (QFile::exists(organizerPath) && !m_organizerWatcher->files().contains(organizerPath)) {
+        m_organizerWatcher->addPath(organizerPath);
+    }
+    const QString organizerDir = QFileInfo(organizerPath).absolutePath();
+    if (QFile::exists(organizerDir) && !m_organizerWatcher->directories().contains(organizerDir)) {
+        m_organizerWatcher->addPath(organizerDir);
+    }
 }
 
 void TodoApp::trackScreenTopology(QScreen *screen)
@@ -3229,9 +3298,100 @@ QScreen *TodoApp::targetScreenForNote(const QJsonObject &note,
     return primary;
 }
 
-QJsonObject TodoApp::placementObjectForPosition(QScreen *screen,
-                                               const QPoint &position,
-                                               const QSize &size) const
+QRect TodoApp::organizerRectForScreen(QScreen *screen) const
+{
+    if (!screen) {
+        return QRect();
+    }
+    QScreen *primary = QGuiApplication::primaryScreen();
+    if (primary && screen != primary) {
+        return QRect();
+    }
+    const QRect work = screenWorkArea(screen);
+    if (!work.isValid()) {
+        return QRect();
+    }
+
+    QRect organizerRect;
+    QSettings settings(organizerConfigPath(), QSettings::IniFormat);
+    const QString configId = settings.value(QStringLiteral("Screen_Resolution/LastStyleConfigId")).toString();
+    if (!configId.isEmpty()) {
+        settings.beginGroup(configId);
+        settings.beginGroup(QStringLiteral("CollectionStyle"));
+        const QStringList types = settings.childGroups();
+        for (const QString &type : types) {
+            settings.beginGroup(type);
+            const int screenIndex = settings.value(QStringLiteral("screen"), -1).toInt();
+            const int x = settings.value(QStringLiteral("X"), -1).toInt();
+            const int y = settings.value(QStringLiteral("Y"), -1).toInt();
+            const int width = settings.value(QStringLiteral("Width"), 0).toInt();
+            const int height = settings.value(QStringLiteral("Height"), 0).toInt();
+            settings.endGroup();
+            if (screenIndex != 1 || x < 0 || y < 0 || width <= 0 || height <= 0) {
+                continue;
+            }
+            const QRect rect = QRect(x, y, width, height).translated(work.topLeft());
+            if (rect.left() < work.left() || rect.top() < work.top()
+                || rect.right() > work.right() || rect.bottom() > work.bottom()) {
+                continue;
+            }
+            organizerRect = organizerRect.isNull() ? rect : organizerRect.united(rect);
+        }
+        settings.endGroup();
+        settings.endGroup();
+    }
+    if (organizerRect.isValid()) {
+        return organizerRect;
+    }
+
+    const int fallbackWidth = qMin(qMax(OrganizerReserveWidth, 600), work.width());
+    const int fallbackHeight = qMin(qMax(OrganizerReserveHeight,
+                                         static_cast<int>(std::ceil(work.height() * 0.6))),
+                                    work.height());
+    return QRect(work.right() - fallbackWidth + 1, work.top(), fallbackWidth, fallbackHeight);
+}
+
+QPoint TodoApp::requestedPositionForPlacement(const QJsonObject &placement,
+                                              QScreen *screen,
+                                              const QSize &preferredSize) const
+{
+    if (!screen) {
+        return QPoint();
+    }
+    const QRect work = screenWorkArea(screen);
+    if (!work.isValid()) {
+        return QPoint();
+    }
+    const int maxX = qMax(0, work.width() - preferredSize.width());
+    const int maxY = qMax(0, work.height() - preferredSize.height());
+    const QString anchorX = placement.value(QStringLiteral("anchorX")).toString();
+    int localX = qMax(0, maxX - NotePlacementMargin);
+    if (anchorX == QStringLiteral("left")) {
+        localX = placement.value(QStringLiteral("marginX")).toInt(NotePlacementMargin);
+    } else if (anchorX == QStringLiteral("right")) {
+        localX = maxX - placement.value(QStringLiteral("marginX")).toInt(NotePlacementMargin);
+    } else if (anchorX == QStringLiteral("fraction")) {
+        localX = qRound(placement.value(QStringLiteral("fx")).toDouble(1.0) * maxX);
+    }
+
+    const QString anchorY = placement.value(QStringLiteral("anchorY")).toString();
+    int localY = NotePlacementMargin;
+    if (anchorY == QStringLiteral("top")) {
+        localY = placement.value(QStringLiteral("marginY")).toInt(NotePlacementMargin);
+    } else if (anchorY == QStringLiteral("bottom")) {
+        localY = maxY - placement.value(QStringLiteral("marginY")).toInt(NotePlacementMargin);
+    } else if (anchorY == QStringLiteral("fraction")) {
+        localY = qRound(placement.value(QStringLiteral("fy")).toDouble(0.0) * maxY);
+    }
+    return QPoint(work.left() + localX, work.top() + localY);
+}
+
+QJsonObject TodoApp::v3PlacementForResolved(QScreen *screen,
+                                            const QPoint &position,
+                                            const QSize &displaySize,
+                                            const QSize &preferredSize,
+                                            const QJsonObject &xIntent,
+                                            bool xMovedLeft) const
 {
     QJsonObject placement;
     placement.insert(QStringLiteral("version"), NotePlacementVersion);
@@ -3243,150 +3403,159 @@ QJsonObject TodoApp::placementObjectForPosition(QScreen *screen,
         return placement;
     }
 
-    const QRect available = screenWorkArea(screen);
-    const int maxX = qMax(0, available.width() - size.width());
-    const int maxY = qMax(0, available.height() - size.height());
-    const int localX = qBound(0, position.x() - available.x(), maxX);
-    const int localY = qBound(0, position.y() - available.y(), maxY);
-    const int leftMargin = localX;
-    const int rightMargin = maxX - localX;
-    const int topMargin = localY;
-    const int bottomMargin = maxY - localY;
-    const int edgeX = qMin(160, qMax(40, available.width() / 6));
-    const int edgeY = qMin(120, qMax(30, available.height() / 8));
+    const QRect work = screenWorkArea(screen);
+    const int localX = position.x() - work.left();
+    const int localTop = position.y() - work.top();
+    const int maxX = qMax(0, work.width() - displaySize.width());
 
-    if (leftMargin <= edgeX && leftMargin <= rightMargin) {
+    QString anchorX = xMovedLeft ? QStringLiteral("left") : xIntent.value(QStringLiteral("anchorX")).toString();
+    if (anchorX.isEmpty()) {
+        const int leftMargin = qBound(0, localX, maxX);
+        const int rightMargin = qMax(0, maxX - leftMargin);
+        const int edge = qMin(160, qMax(40, work.width() / 6));
+        if (leftMargin <= edge && leftMargin <= rightMargin) {
+            anchorX = QStringLiteral("left");
+        } else if (rightMargin <= edge) {
+            anchorX = QStringLiteral("right");
+        } else {
+            anchorX = QStringLiteral("fraction");
+        }
+    }
+
+    if (anchorX == QStringLiteral("left")) {
         placement.insert(QStringLiteral("anchorX"), QStringLiteral("left"));
-        placement.insert(QStringLiteral("marginX"), leftMargin);
-    } else if (rightMargin <= edgeX) {
+        placement.insert(QStringLiteral("marginX"), qBound(0, localX, maxX));
+    } else if (anchorX == QStringLiteral("right")) {
         placement.insert(QStringLiteral("anchorX"), QStringLiteral("right"));
-        placement.insert(QStringLiteral("marginX"), rightMargin);
+        placement.insert(QStringLiteral("marginX"), qMax(0, maxX - localX));
     } else {
         placement.insert(QStringLiteral("anchorX"), QStringLiteral("fraction"));
         placement.insert(QStringLiteral("fx"),
-                         maxX > 0 ? static_cast<double>(localX) / static_cast<double>(maxX) : 0.0);
+                         maxX > 0 ? static_cast<double>(qBound(0, localX, maxX)) / maxX : 0.0);
     }
 
-    if (topMargin <= edgeY && topMargin <= bottomMargin) {
-        placement.insert(QStringLiteral("anchorY"), QStringLiteral("top"));
-        placement.insert(QStringLiteral("marginY"), topMargin);
-    } else if (bottomMargin <= edgeY) {
-        placement.insert(QStringLiteral("anchorY"), QStringLiteral("bottom"));
-        placement.insert(QStringLiteral("marginY"), bottomMargin);
-    } else {
-        placement.insert(QStringLiteral("anchorY"), QStringLiteral("fraction"));
-        placement.insert(QStringLiteral("fy"),
-                         maxY > 0 ? static_cast<double>(localY) / static_cast<double>(maxY) : 0.0);
-    }
+    placement.insert(QStringLiteral("anchorY"), QStringLiteral("top"));
+    placement.insert(QStringLiteral("marginY"), qMax(0, localTop));
     return placement;
 }
 
-QPoint TodoApp::positionForPlacement(const QJsonObject &placement,
-                                     QScreen *screen,
-                                     const QSize &size) const
+TodoApp::NoteResolvedLayout TodoApp::resolveNoteLayout(QScreen *screen,
+                                                       const QSize &preferredSize,
+                                                       const QPoint &requestedPosition,
+                                                       const QJsonObject &xIntent) const
 {
+    NoteResolvedLayout layout;
+    layout.preferredSize = preferredSize;
+    layout.displaySize = preferredSize;
+    layout.position = requestedPosition;
     if (!screen) {
-        return QPoint();
-    }
-    const QRect available = screenWorkArea(screen);
-    const int maxX = qMax(0, available.width() - size.width());
-    const int maxY = qMax(0, available.height() - size.height());
-    const QString anchorX = placement.value(QStringLiteral("anchorX")).toString();
-    const QString anchorY = placement.value(QStringLiteral("anchorY")).toString();
-
-    int localX = qMax(0, maxX - NotePlacementMargin);
-    if (anchorX == QStringLiteral("left")) {
-        localX = placement.value(QStringLiteral("marginX")).toInt(NotePlacementMargin);
-    } else if (anchorX == QStringLiteral("right")) {
-        localX = maxX - placement.value(QStringLiteral("marginX")).toInt(NotePlacementMargin);
-    } else if (anchorX == QStringLiteral("fraction")) {
-        localX = qRound(placement.value(QStringLiteral("fx")).toDouble(1.0) * maxX);
+        layout.placement = v3PlacementForResolved(nullptr, requestedPosition, preferredSize,
+                                                  preferredSize, xIntent, false);
+        return layout;
     }
 
-    int localY = NotePlacementMargin;
-    if (anchorY == QStringLiteral("top")) {
-        localY = placement.value(QStringLiteral("marginY")).toInt(NotePlacementMargin);
-    } else if (anchorY == QStringLiteral("bottom")) {
-        localY = maxY - placement.value(QStringLiteral("marginY")).toInt(NotePlacementMargin);
-    } else if (anchorY == QStringLiteral("fraction")) {
-        localY = qRound(placement.value(QStringLiteral("fy")).toDouble(0.0) * maxY);
+    const QRect work = screenWorkArea(screen);
+    if (!work.isValid()) {
+        layout.placement = v3PlacementForResolved(screen, requestedPosition, preferredSize,
+                                                  preferredSize, xIntent, false);
+        return layout;
+    }
+    const QRect reserve = organizerRectForScreen(screen);
+    const int displayW = qMin(qMax(1, preferredSize.width()), work.width());
+    int localX = qBound(0, requestedPosition.x() - work.left(), qMax(0, work.width() - displayW));
+
+    bool xMovedLeft = false;
+    if (work.height() < NoteMinimumHeight) {
+        layout.displaySize = QSize(displayW, qMin(preferredSize.height(), work.height()));
+        layout.position = QPoint(work.left() + localX, work.top());
+        layout.placement = v3PlacementForResolved(screen, layout.position, layout.displaySize,
+                                                  preferredSize, xIntent, false);
+        return layout;
     }
 
-    return QPoint(available.x() + qBound(0, localX, maxX),
-                  available.y() + qBound(0, localY, maxY));
+    const int maxTop = qMax(0, work.height() - NoteMinimumHeight);
+    int localTop = qBound(0, requestedPosition.y() - work.top(), maxTop);
+
+    if (reserve.isValid()) {
+        const QRect reserveLocal = reserve.translated(-work.topLeft());
+        const QRect requestedRect(localX, localTop, displayW, preferredSize.height());
+        if (requestedRect.intersects(reserveLocal)) {
+            const int belowY = reserveLocal.bottom() + 1 + OrganizerReserveGap;
+            if (belowY <= maxTop) {
+                localTop = qMax(localTop, belowY);
+            } else {
+                const int leftX = reserveLocal.left() - displayW - OrganizerReserveGap;
+                if (leftX >= 0) {
+                    localX = leftX;
+                    localTop = qBound(0, localTop, maxTop);
+                    xMovedLeft = true;
+                }
+            }
+        }
+    }
+
+    int displayH = qMin(preferredSize.height(), work.height() - localTop);
+    if (displayH < NoteMinimumHeight) {
+        localTop = qMax(0, work.height() - NoteMinimumHeight);
+        displayH = qMin(preferredSize.height(), work.height() - localTop);
+    }
+    layout.displaySize = QSize(displayW, qMax(1, displayH));
+    layout.position = QPoint(work.left() + localX, work.top() + localTop);
+    layout.placement = v3PlacementForResolved(screen, layout.position, layout.displaySize,
+                                              preferredSize, xIntent, xMovedLeft);
+    return layout;
 }
 
-QPoint TodoApp::legacyMigratedPosition(QScreen *screen,
-                                       const QJsonObject &note,
-                                       const QSize &size) const
+QPoint TodoApp::defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const
 {
     if (!screen) {
         return defaultNotePosition();
     }
-    const QRect available = screenWorkArea(screen);
-    const int maxX = qMax(0, available.width() - size.width());
-    const int maxY = qMax(0, available.height() - size.height());
-    const int localX = qMax(0, maxX - NotePlacementMargin);
-
-    int localY = NotePlacementMargin;
-    QPoint oldPosition;
-    if (jsonPoint(note.value(QStringLiteral("position")).toObject(), &oldPosition)) {
-        // Keep the old vertical order, but never the old absolute x. This is
-        // the one-time cleanup for notes written before placement anchors.
-        localY = qBound(0, oldPosition.y() - available.y(), maxY);
+    const QRect work = screenWorkArea(screen);
+    if (!work.isValid()) {
+        return defaultNotePosition();
     }
-    return QPoint(available.x() + localX, available.y() + localY);
+    const int x = work.right() - size.width() - NotePlacementMargin;
+    return QPoint(qMax(work.left(), x), work.top() + NotePlacementMargin);
 }
 
-TodoApp::NoteDisplayLayout TodoApp::effectiveNoteLayout(QScreen *screen,
-                                                       const QPoint &desiredPosition,
-                                                       const QSize &preferredSize) const
+void TodoApp::applyNoteDisplayLayout(const QString &noteId, QQuickView *view)
 {
-    NoteDisplayLayout layout{desiredPosition, preferredSize};
-    if (!screen) {
-        return layout;
+    if (noteId.isEmpty() || !view || m_applyingNoteLayout) {
+        return;
     }
-    QScreen *primary = QGuiApplication::primaryScreen();
-    if (screen != primary) {
-        return layout;
+    QJsonObject note = noteById(noteId);
+    if (note.isEmpty()) {
+        return;
     }
-    const QRect available = screenWorkArea(screen);
-    const QRect reserve = organizerReserveRect(available);
-    if (!reserve.isValid()) {
-        return layout;
+    const QSize preferredSize(
+        note.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toInt(280),
+        note.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toInt(400));
+    if (note.value(QStringLiteral("placement")).toObject().value(QStringLiteral("version")).toInt(0) < NotePlacementVersion) {
+        note = migrateNotePlacement(noteId, note, preferredSize);
     }
-    if (!QRect(desiredPosition, preferredSize).intersects(reserve)) {
-        return layout;
+    QScreen *target = targetScreenForNote(note, nullptr);
+    if (!target) {
+        target = QGuiApplication::primaryScreen();
     }
+    if (!target) {
+        return;
+    }
+    const QJsonObject placement = note.value(QStringLiteral("placement")).toObject();
+    QPoint requested = requestedPositionForPlacement(placement, target, preferredSize);
+    if (placement.isEmpty()) {
+        requested = defaultNotePositionOnScreen(target, preferredSize);
+    }
+    const NoteResolvedLayout layout = resolveNoteLayout(target, preferredSize, requested, placement);
 
-    const int width = qMin(preferredSize.width(), available.width());
-    const int x = qBound(available.left(), desiredPosition.x(), available.right() - width + 1);
-    const int belowY = reserve.bottom() + 1 + OrganizerReserveGap;
-    const int maxHeightBelow = available.bottom() - belowY + 1;
-
-    if (preferredSize.height() <= maxHeightBelow) {
-        layout.position = QPoint(x, belowY);
-        layout.size = QSize(width, preferredSize.height());
-        return layout;
+    QScopedValueRollback<bool> guard(m_applyingNoteLayout, true);
+    if (view->size() != layout.displaySize) {
+        view->resize(layout.displaySize);
     }
-    if (maxHeightBelow >= NoteMinimumHeight) {
-        // The user chose to keep the right edge; shrink the visible height and
-        // let the note content scroll. The preferred size is left untouched.
-        layout.position = QPoint(x, belowY);
-        layout.size = QSize(width, maxHeightBelow);
-        return layout;
+    if (view->position() != layout.position) {
+        view->setPosition(layout.position);
     }
-
-    // Extremely short screen: place the full-size note left of the organizer.
-    const int leftX = reserve.left() - width - OrganizerReserveGap;
-    if (leftX >= available.left()) {
-        const int maxY = qMax(available.top(), available.bottom() - preferredSize.height() + 1);
-        const int y = qBound(available.top(), desiredPosition.y(), maxY);
-        layout.position = QPoint(leftX, y);
-        layout.size = QSize(width, qMin(preferredSize.height(), available.height()));
-        return layout;
-    }
-    return layout;
+    updateNoteScreenSnapshot(noteId, target, layout.position);
 }
 
 QJsonObject TodoApp::migrateNotePlacement(const QString &noteId,
@@ -3411,323 +3580,352 @@ QJsonObject TodoApp::migrateNotePlacement(const QString &noteId,
     if (!target) {
         return note;
     }
+    const QRect work = screenWorkArea(target);
+    if (!work.isValid()) {
+        return note;
+    }
 
-    const QPoint migrated = legacyMigratedPosition(target, note, size);
-    const QRect available = screenWorkArea(target);
+    QJsonObject xIntent;
+    QPoint requested;
+    if (existing.isEmpty()) {
+        xIntent.insert(QStringLiteral("anchorX"), QStringLiteral("right"));
+        xIntent.insert(QStringLiteral("marginX"), NotePlacementMargin);
+        QPoint oldPosition;
+        int localY = NotePlacementMargin;
+        if (jsonPoint(note.value(QStringLiteral("position")).toObject(), &oldPosition)) {
+            localY = qBound(0, oldPosition.y() - work.top(),
+                            qMax(0, work.height() - size.height()));
+        }
+        requested = QPoint(work.right() - size.width() - NotePlacementMargin, work.top() + localY);
+    } else {
+        xIntent = existing;
+        requested = requestedPositionForPlacement(existing, target, size);
+    }
+
+    const NoteResolvedLayout layout = resolveNoteLayout(target, size, requested, xIntent);
+    const QRect finalWork = screenWorkArea(target);
     QJsonObject patch;
-    patch.insert(QStringLiteral("placement"), placementObjectForPosition(target, migrated, size));
+    patch.insert(QStringLiteral("placement"), layout.placement);
     patch.insert(QStringLiteral("position"), QJsonObject{
-        {QStringLiteral("x"), migrated.x()},
-        {QStringLiteral("y"), migrated.y()}
+        {QStringLiteral("x"), layout.position.x()},
+        {QStringLiteral("y"), layout.position.y()}
     });
-    patch.insert(QStringLiteral("screenOffset"), QJsonObject{
-        {QStringLiteral("x"), migrated.x() - available.x()},
-        {QStringLiteral("y"), migrated.y() - available.y()}
-    });
-
+    if (finalWork.isValid()) {
+        patch.insert(QStringLiteral("screenOffset"), QJsonObject{
+            {QStringLiteral("x"), layout.position.x() - finalWork.x()},
+            {QStringLiteral("y"), layout.position.y() - finalWork.y()}
+        });
+    }
     if (!roleKnown) {
-        const QString assignedRole = target == primary
-            ? QStringLiteral("primary")
-            : QStringLiteral("secondary");
-        patch.insert(QStringLiteral("screenRole"), assignedRole);
-        patch.insert(QStringLiteral("screenName"), target->name());
-        if (assignedRole == QStringLiteral("secondary") && primary) {
-            const QString side = screenSideFor(target, primary);
-            const QList<QScreen *> secondaries = secondaryScreensSorted(primary);
-            const QList<QScreen *> sameSide = secondaryScreensForSide(primary, side);
-            patch.insert(QStringLiteral("screenSide"), side);
-            patch.insert(QStringLiteral("screenId"), screenIdentityFor(target));
-            patch.insert(QStringLiteral("screenSlot"), secondaries.indexOf(target));
-            patch.insert(QStringLiteral("screenSideSlot"), sameSide.indexOf(target));
-        } else {
-            patch.insert(QStringLiteral("screenSide"), QString());
-            patch.insert(QStringLiteral("screenId"), QString());
-            patch.insert(QStringLiteral("screenSlot"), -1);
-            patch.insert(QStringLiteral("screenSideSlot"), -1);
+        const QJsonObject ownership = screenOwnershipPatch(target, primary);
+        for (auto it = ownership.constBegin(); it != ownership.constEnd(); ++it) {
+            patch.insert(it.key(), it.value());
         }
     }
 
+    const QJsonObject oldPlacement = note.value(QStringLiteral("placement")).toObject();
+    const QJsonObject oldPosition = note.value(QStringLiteral("position")).toObject();
+    if (oldPlacement == layout.placement
+        && oldPosition.value(QStringLiteral("x")).toInt() == layout.position.x()
+        && oldPosition.value(QStringLiteral("y")).toInt() == layout.position.y()) {
+        return note;
+    }
     updateNote(noteId, patch);
     return noteById(noteId);
 }
 
-QPoint TodoApp::restoredNotePosition(const QJsonObject &note, const QSize &size) const
-{
-    QScreen *target = targetScreenForNote(note, nullptr);
-    if (!target) {
-        target = QGuiApplication::primaryScreen();
-    }
-    if (!target) {
-        return defaultNotePosition();
-    }
-
-    const QJsonObject placement = note.value(QStringLiteral("placement")).toObject();
-    if (!placement.isEmpty()) {
-        return clampedNotePosition(positionForPlacement(placement, target, size), size, target);
-    }
-    // openNoteWithLayer() migrates old data before this call. Keep a safe
-    // top-right fallback for any note that still reaches this path.
-    return clampedNotePosition(legacyMigratedPosition(target, note, size), size, target);
-}
-
 void TodoApp::refreshNoteWindowsForScreens()
 {
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
     for (auto it = m_noteViews.cbegin(); it != m_noteViews.cend(); ++it) {
         QQuickView *view = it.value();
         if (!view) {
             continue;
         }
-        const QJsonObject note = noteById(it.key());
-        if (note.isEmpty()) {
+        if (m_noteInteractions.value(it.key()).active) {
             continue;
         }
-        if (m_noteUserGeometryUntil.value(it.key(), 0) >= now
-            || m_noteUserResizeUntil.value(it.key(), 0) >= now) {
-            continue;
+        applyNoteDisplayLayout(it.key(), view);
+    }
+}
+
+bool TodoApp::isLeftMouseButtonDown() const
+{
+    Display *display = XOpenDisplay(nullptr);
+    if (display) {
+        Window root = None;
+        Window child = None;
+        int rootX = 0;
+        int rootY = 0;
+        int winX = 0;
+        int winY = 0;
+        unsigned int mask = 0;
+        const Bool ok = XQueryPointer(display, DefaultRootWindow(display),
+                                      &root, &child, &rootX, &rootY, &winX, &winY, &mask);
+        XCloseDisplay(display);
+        if (ok) {
+            return (mask & Button1Mask) != 0;
         }
-
-        const QSize windowSize = view->size();
-        const QJsonObject preferredObject = note.value(QStringLiteral("size")).toObject();
-        const QSize preferredSize(
-            preferredObject.value(QStringLiteral("width")).toInt(view->width()),
-            preferredObject.value(QStringLiteral("height")).toInt(view->height()));
-        const auto snapshotIt = m_lastNoteScreens.constFind(it.key());
-        const NoteScreenSnapshot *snapshot = snapshotIt == m_lastNoteScreens.cend()
-            ? nullptr
-            : &snapshotIt.value();
-        QScreen *target = targetScreenForNote(note, snapshot);
-        if (!target) {
-            QPoint savedPosition;
-            const bool hasPosition = jsonPoint(note.value(QStringLiteral("position")).toObject(), &savedPosition);
-            if (hasPosition && !screenForWindowRect(QRect(savedPosition, windowSize))) {
-                if (QScreen *primary = QGuiApplication::primaryScreen()) {
-                    const QPoint desired = clampedNotePosition(
-                        defaultNotePositionOnScreen(primary, windowSize), windowSize, primary);
-                    if (view->position() != desired) {
-                        qInfo().noquote() << "Note placement: rescuing unreachable note" << it.key()
-                                          << "to primary screen" << primary->name()
-                                          << "at" << desired;
-                        view->setPosition(desired);
-                    }
-                    updateNoteScreenSnapshot(it.key(), primary, view->position());
-                }
-            }
-            continue;
-        }
-
-        const QJsonObject placement = note.value(QStringLiteral("placement")).toObject();
-        QPoint desired = placement.isEmpty()
-            ? legacyMigratedPosition(target, note, preferredSize)
-            : positionForPlacement(placement, target, preferredSize);
-        desired = clampedNotePosition(desired, preferredSize, target);
-        const NoteDisplayLayout layout = effectiveNoteLayout(target, desired, preferredSize);
-
-        const QScreen *current = screenForWindowRect(QRect(layout.position, layout.size));
-        const bool sizeChanged = view->size() != layout.size;
-        if (current != target || view->position() != layout.position || sizeChanged) {
-            qInfo().noquote() << "Note placement: restoring note" << it.key()
-                              << "role" << (target == QGuiApplication::primaryScreen()
-                                                ? QStringLiteral("primary")
-                                                : QStringLiteral("secondary"))
-                              << "to screen" << target->name()
-                              << "at" << layout.position << layout.size
-                              << "(was" << view->position() << view->size()
-                              << "on" << (current ? current->name() : QStringLiteral("<none>"))
-                              << ")";
-            if (sizeChanged) {
-                view->resize(layout.size);
-            }
-            if (view->position() != layout.position) {
-                view->setPosition(layout.position);
-            }
-        }
-        updateNoteScreenSnapshot(it.key(), target, layout.position);
     }
+    return (QGuiApplication::mouseButtons() & Qt::LeftButton) != 0;
 }
 
-QPoint TodoApp::defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const
+void TodoApp::beginNoteInteraction(const QString &noteId, QQuickView *view, bool resize)
 {
-    if (!screen) {
-        return defaultNotePosition();
-    }
-    const QRect available = screenWorkArea(screen);
-    const QSize effectiveSize(qMin(size.width(), available.width()),
-                               qMin(size.height(), available.height()));
-    return clampPositionToAvailable(
-        QPoint(available.right() - effectiveSize.width() - 20, available.top() + 20),
-        size,
-        available);
-}
-
-QPoint TodoApp::clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const
-{
-    if (!screen) {
-        return position;
-    }
-    return clampPositionToAvailable(position, size, screenWorkArea(screen));
-}
-
-void TodoApp::noteMoveStarted(const QString &noteId)
-{
-    if (noteId.isEmpty()) {
+    if (noteId.isEmpty() || !view || m_applyingNoteLayout) {
         return;
     }
-    // The drag currently in progress is explicit user intent. Keep a short
-    // window so the debounced geometry save is accepted even if the window
-    // manager finishes the move slightly after the pointer is released.
-    m_noteUserGeometryUntil.insert(noteId, QDateTime::currentMSecsSinceEpoch() + 10000);
-}
-
-void TodoApp::noteResizeStarted(const QString &noteId)
-{
-    if (noteId.isEmpty()) {
-        return;
-    }
-    m_noteUserResizeUntil.insert(noteId, QDateTime::currentMSecsSinceEpoch() + 10000);
-}
-
-void TodoApp::scheduleNoteGeometrySave(const QString &noteId, QQuickView *view)
-{
-    if (noteId.isEmpty() || !view) {
-        return;
-    }
-
-    QTimer *timer = m_noteGeometrySaveTimers.value(noteId);
-    if (!timer) {
-        QPointer<QQuickView> guardedView(view);
-        timer = new QTimer(this);
-        timer->setSingleShot(true);
-        timer->setInterval(350);
-        connect(timer, &QTimer::timeout, this, [this, noteId, guardedView]() {
-            saveNoteGeometry(noteId, guardedView);
-        });
-        m_noteGeometrySaveTimers.insert(noteId, timer);
-    }
-    timer->start();
-}
-
-void TodoApp::saveNoteGeometry(const QString &noteId, const QQuickView *view)
-{
-    if (noteId.isEmpty() || !view) {
-        return;
-    }
-    // Only an explicit user drag/resize may update the stored placement.
-    // Window-manager moves caused by monitor hotplug must never rewrite the
-    // screen role or anchor; they are transient and are corrected below.
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    const bool userResize = m_noteUserResizeUntil.value(noteId, 0) >= now;
-    const bool userMove = m_noteUserGeometryUntil.value(noteId, 0) >= now;
-    if (!userResize && !userMove) {
-        return;
-    }
-
     const QJsonObject note = noteById(noteId);
     if (note.isEmpty()) {
         return;
     }
+    NoteUserInteraction interaction;
+    interaction.active = true;
+    interaction.resize = resize;
+    interaction.startPos = view->position();
+    interaction.startDisplaySize = view->size();
+    interaction.startPreferredSize = QSize(
+        note.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toInt(280),
+        note.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toInt(400));
+    interaction.lastPos = interaction.startPos;
+    interaction.lastDisplaySize = interaction.startDisplaySize;
+    interaction.lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+    m_noteInteractions.insert(noteId, interaction);
+    scheduleNoteInteractionTimer(noteId);
+}
 
-    const QJsonObject currentSize = note.value(QStringLiteral("size")).toObject();
-    const QJsonObject currentPosition = note.value(QStringLiteral("position")).toObject();
+void TodoApp::noteMoveStarted(const QString &noteId)
+{
+    beginNoteInteraction(noteId, m_noteViews.value(noteId), false);
+}
 
-    const QRect windowGeometry(view->x(), view->y(), view->width(), view->height());
-    QScreen *screen = screenForWindowRect(windowGeometry);
+void TodoApp::noteResizeStarted(const QString &noteId)
+{
+    beginNoteInteraction(noteId, m_noteViews.value(noteId), true);
+}
+
+void TodoApp::endNoteInteraction(const QString &noteId)
+{
+    auto it = m_noteInteractions.find(noteId);
+    if (it == m_noteInteractions.end() || !it->active) {
+        return;
+    }
+    if (isLeftMouseButtonDown()) {
+        scheduleNoteInteractionTimer(noteId);
+        return;
+    }
+    if (!it->captureFrozen) {
+        it->captureFrozen = true;
+        it->pendingCommit = true;
+    }
+    scheduleNoteInteractionTimer(noteId);
+}
+
+void TodoApp::noteMoveEnded(const QString &noteId)
+{
+    endNoteInteraction(noteId);
+}
+
+void TodoApp::noteResizeEnded(const QString &noteId)
+{
+    endNoteInteraction(noteId);
+}
+
+void TodoApp::handleNoteGeometryChanged(const QString &noteId, QQuickView *view)
+{
+    if (m_applyingNoteLayout || !view) {
+        return;
+    }
+    auto it = m_noteInteractions.find(noteId);
+    if (it != m_noteInteractions.end() && it->active) {
+        if (isLeftMouseButtonDown()) {
+            it->lastPos = view->position();
+            it->lastDisplaySize = view->size();
+            it->lastChangeMs = QDateTime::currentMSecsSinceEpoch();
+            it->captureFrozen = false;
+            it->pendingCommit = false;
+            scheduleNoteInteractionTimer(noteId);
+        } else if (!it->captureFrozen) {
+            it->captureFrozen = true;
+            it->pendingCommit = true;
+            scheduleNoteInteractionTimer(noteId);
+        }
+        return;
+    }
+    scheduleNoteInteractionTimer(noteId);
+}
+
+void TodoApp::scheduleNoteInteractionTimer(const QString &noteId)
+{
+    if (noteId.isEmpty()) {
+        return;
+    }
+    QTimer *timer = m_noteInteractionTimers.value(noteId);
+    if (!timer) {
+        timer = new QTimer(this);
+        timer->setSingleShot(true);
+        timer->setInterval(300);
+        connect(timer, &QTimer::timeout, this, [this, noteId]() {
+            onNoteInteractionTimer(noteId);
+        });
+        m_noteInteractionTimers.insert(noteId, timer);
+    }
+    timer->start();
+}
+
+void TodoApp::onNoteInteractionTimer(const QString &noteId)
+{
+    auto it = m_noteInteractions.find(noteId);
+    if (it != m_noteInteractions.end() && it->active) {
+        if (isLeftMouseButtonDown()) {
+            scheduleNoteInteractionTimer(noteId);
+            return;
+        }
+        if (!it->captureFrozen) {
+            it->captureFrozen = true;
+            it->pendingCommit = true;
+        }
+        commitNoteInteraction(noteId);
+        return;
+    }
+    reassertNoteDisplay(noteId);
+}
+
+void TodoApp::commitNoteInteraction(const QString &noteId, bool force)
+{
+    auto it = m_noteInteractions.find(noteId);
+    if (it == m_noteInteractions.end() || !it->active) {
+        return;
+    }
+    if (!force && isLeftMouseButtonDown()) {
+        scheduleNoteInteractionTimer(noteId);
+        return;
+    }
+
+    QQuickView *view = m_noteViews.value(noteId);
+    QJsonObject note = noteById(noteId);
+    if (!view || note.isEmpty()) {
+        m_noteInteractions.remove(noteId);
+        return;
+    }
+
+    NoteUserInteraction interaction = it.value();
+    QSize preferredSize = interaction.startPreferredSize;
+    if (interaction.resize) {
+        if (interaction.lastDisplaySize.width() != interaction.startDisplaySize.width()) {
+            preferredSize.setWidth(interaction.lastDisplaySize.width());
+        }
+        if (interaction.lastDisplaySize.height() != interaction.startDisplaySize.height()) {
+            preferredSize.setHeight(interaction.lastDisplaySize.height());
+        }
+    }
+
+    const bool positionChanged = interaction.lastPos != interaction.startPos;
+    const bool sizeChanged = interaction.lastDisplaySize != interaction.startDisplaySize;
+    if (!positionChanged && !sizeChanged) {
+        m_noteInteractions.remove(noteId);
+        if (QTimer *timer = m_noteInteractionTimers.take(noteId)) {
+            timer->stop();
+            timer->deleteLater();
+        }
+        return;
+    }
+
+    QScreen *screen = screenForWindowRect(QRect(interaction.lastPos, interaction.lastDisplaySize));
     if (!screen) {
-        screen = view->screen();
+        screen = targetScreenForNote(note, nullptr);
     }
     if (!screen) {
         screen = QGuiApplication::primaryScreen();
     }
-    QScreen *primary = QGuiApplication::primaryScreen();
-    const QString screenName = screen ? screen->name() : QString();
-    const QRect available = screen ? screenWorkArea(screen) : QRect();
-    const QPoint screenOffset = available.isValid()
-        ? QPoint(view->x() - available.x(), view->y() - available.y())
-        : QPoint();
-    const QString screenRole = screen
-        ? (screen == primary ? QStringLiteral("primary") : QStringLiteral("secondary"))
-        : QString();
-    QString screenSide;
-    QString screenIdentity;
-    int screenSlot = -1;
-    int screenSideSlot = -1;
-    if (screen && screen != primary) {
-        screenSide = screenSideFor(screen, primary);
-        screenIdentity = screenIdentityFor(screen);
-        const QList<QScreen *> secondaries = secondaryScreensSorted(primary);
-        screenSlot = secondaries.indexOf(screen);
-        const QList<QScreen *> sameSide = secondaryScreensForSide(primary, screenSide);
-        screenSideSlot = sameSide.indexOf(screen);
-    }
-
-    QSize preferredSize(currentSize.value(QStringLiteral("width")).toInt(280),
-                        currentSize.value(QStringLiteral("height")).toInt(400));
-    if (userResize) {
-        preferredSize = view->size();
-    }
-    const QJsonObject placement = placementObjectForPosition(
-        screen, QPoint(view->x(), view->y()), preferredSize);
-
-    if (screen) {
-        updateNoteScreenSnapshot(noteId, screen, QPoint(view->x(), view->y()));
-    }
-
-    const bool metadataUnchanged = !screenRole.isEmpty()
-        && note.value(QStringLiteral("screenRole")).toString() == screenRole
-        && note.value(QStringLiteral("screenName")).toString() == screenName
-        && note.value(QStringLiteral("placement")).toObject() == placement
-        && (screenRole == QStringLiteral("primary")
-            || (note.value(QStringLiteral("screenSide")).toString() == screenSide
-                && note.value(QStringLiteral("screenId")).toString() == screenIdentity
-                && note.value(QStringLiteral("screenSlot")).toInt(-1) == screenSlot
-                && note.value(QStringLiteral("screenSideSlot")).toInt(-1) == screenSideSlot));
-    const bool positionUnchanged = currentPosition.value(QStringLiteral("x")).toInt() == view->x()
-        && currentPosition.value(QStringLiteral("y")).toInt() == view->y();
-    const bool sizeUnchanged = !userResize
-        || (currentSize.value(QStringLiteral("width")).toInt() == view->width()
-            && currentSize.value(QStringLiteral("height")).toInt() == view->height());
-    if (positionUnchanged && sizeUnchanged && metadataUnchanged) {
+    if (!screen) {
         return;
     }
 
+    const NoteResolvedLayout layout = resolveNoteLayout(
+        screen, preferredSize, interaction.lastPos, QJsonObject());
+    const QRect work = screenWorkArea(screen);
+    {
+        QScopedValueRollback<bool> guard(m_applyingNoteLayout, true);
+        if (view->size() != layout.displaySize) {
+            view->resize(layout.displaySize);
+        }
+        if (view->position() != layout.position) {
+            view->setPosition(layout.position);
+        }
+    }
+
     QJsonObject patch;
-    if (userResize) {
-        // Only an explicit resize changes the preferred size. A move on an
-        // auto-shrunk small screen must not overwrite the height the user
-        // wants when the note returns to a larger screen.
+    patch.insert(QStringLiteral("placement"), layout.placement);
+    patch.insert(QStringLiteral("position"), QJsonObject{
+        {QStringLiteral("x"), layout.position.x()},
+        {QStringLiteral("y"), layout.position.y()}
+    });
+    if (interaction.resize) {
         patch.insert(QStringLiteral("size"), QJsonObject{
-            {QStringLiteral("width"), view->width()},
-            {QStringLiteral("height"), view->height()}
+            {QStringLiteral("width"), preferredSize.width()},
+            {QStringLiteral("height"), preferredSize.height()}
         });
     }
-    patch.insert(QStringLiteral("position"), QJsonObject{
-        {QStringLiteral("x"), view->x()},
-        {QStringLiteral("y"), view->y()}
-    });
-    patch.insert(QStringLiteral("placement"), placement);
-    if (!screenRole.isEmpty()) {
-        patch.insert(QStringLiteral("screenRole"), screenRole);
-        patch.insert(QStringLiteral("screenName"), screenName);
-        if (available.isValid()) {
-            // Kept for older versions/diagnostics. Placement is authoritative.
-            patch.insert(QStringLiteral("screenOffset"), QJsonObject{
-                {QStringLiteral("x"), screenOffset.x()},
-                {QStringLiteral("y"), screenOffset.y()}
-            });
-        }
-        if (screenRole == QStringLiteral("secondary")) {
-            patch.insert(QStringLiteral("screenSide"), screenSide);
-            patch.insert(QStringLiteral("screenId"), screenIdentity);
-            patch.insert(QStringLiteral("screenSlot"), screenSlot);
-            patch.insert(QStringLiteral("screenSideSlot"), screenSideSlot);
-        } else {
-            patch.insert(QStringLiteral("screenSide"), QString());
-            patch.insert(QStringLiteral("screenId"), QString());
-            patch.insert(QStringLiteral("screenSlot"), -1);
-            patch.insert(QStringLiteral("screenSideSlot"), -1);
-        }
+    if (work.isValid()) {
+        patch.insert(QStringLiteral("screenOffset"), QJsonObject{
+            {QStringLiteral("x"), layout.position.x() - work.x()},
+            {QStringLiteral("y"), layout.position.y() - work.y()}
+        });
     }
-    updateNote(noteId, patch);
+    const QJsonObject ownership = screenOwnershipPatch(screen, QGuiApplication::primaryScreen());
+    for (auto ownershipIt = ownership.constBegin(); ownershipIt != ownership.constEnd(); ++ownershipIt) {
+        patch.insert(ownershipIt.key(), ownershipIt.value());
+    }
+
+    m_noteInteractions.remove(noteId);
+    if (QTimer *timer = m_noteInteractionTimers.take(noteId)) {
+        timer->stop();
+        timer->deleteLater();
+    }
+
+    const QJsonObject currentPlacement = note.value(QStringLiteral("placement")).toObject();
+    const QJsonObject currentPosition = note.value(QStringLiteral("position")).toObject();
+    const bool metadataSame = currentPlacement == layout.placement
+        && currentPosition.value(QStringLiteral("x")).toInt() == layout.position.x()
+        && currentPosition.value(QStringLiteral("y")).toInt() == layout.position.y()
+        && (!interaction.resize
+            || (note.value(QStringLiteral("size")).toObject().value(QStringLiteral("width")).toInt()
+                    == preferredSize.width()
+                && note.value(QStringLiteral("size")).toObject().value(QStringLiteral("height")).toInt()
+                    == preferredSize.height()));
+    if (!metadataSame) {
+        updateNote(noteId, patch);
+    }
+    updateNoteScreenSnapshot(noteId, screen, layout.position);
+}
+
+void TodoApp::reassertNoteDisplay(const QString &noteId)
+{
+    QQuickView *view = m_noteViews.value(noteId);
+    if (!view || m_applyingNoteLayout || m_noteInteractions.value(noteId).active) {
+        return;
+    }
+    const QJsonObject note = noteById(noteId);
+    if (note.isEmpty()) {
+        return;
+    }
+    QScreen *target = targetScreenForNote(note, nullptr);
+    if (!target) {
+        target = QGuiApplication::primaryScreen();
+    }
+    if (!target) {
+        return;
+    }
+    const QRect work = screenWorkArea(target);
+    const QRect current(view->position(), view->size());
+    const QRect reserve = organizerRectForScreen(target);
+    const QScreen *currentScreen = screenForWindowRect(current);
+    const bool outside = work.isValid() && !work.contains(current);
+    const bool overlaps = reserve.isValid() && current.intersects(reserve);
+    if (currentScreen == target && !outside && !overlaps) {
+        return;
+    }
+    applyNoteDisplayLayout(noteId, view);
 }
 
 // void TodoApp::showEventEditor(const QVariantMap &eventData)
@@ -3827,6 +4025,9 @@ QString TodoApp::importData()
     saveNotes();
     emit notesChanged();
     refreshNoteControllers();
+    for (auto it = m_noteViews.begin(); it != m_noteViews.end(); ++it) {
+        applyNoteDisplayLayout(it.key(), it.value());
+    }
     trackTelemetry(QStringLiteral("data_imported"),
                    QStringLiteral("功能点击"),
                    QStringLiteral("data"),
@@ -4215,15 +4416,20 @@ void TodoApp::ensureSeedData()
         {QStringLiteral("updatedDate"), isoNow()}
     };
     if (QScreen *screen = QGuiApplication::primaryScreen()) {
+        const QSize seedSize(280, 400);
+        const NoteResolvedLayout layout = resolveNoteLayout(screen, seedSize, pos);
         const QRect available = screenWorkArea(screen);
+        seedNote.insert(QStringLiteral("position"), QJsonObject{
+            {QStringLiteral("x"), layout.position.x()},
+            {QStringLiteral("y"), layout.position.y()}
+        });
+        seedNote.insert(QStringLiteral("placement"), layout.placement);
         seedNote.insert(QStringLiteral("screenRole"), QStringLiteral("primary"));
         seedNote.insert(QStringLiteral("screenName"), screen->name());
         seedNote.insert(QStringLiteral("screenOffset"), QJsonObject{
-            {QStringLiteral("x"), pos.x() - available.x()},
-            {QStringLiteral("y"), pos.y() - available.y()}
+            {QStringLiteral("x"), available.isValid() ? layout.position.x() - available.x() : layout.position.x()},
+            {QStringLiteral("y"), available.isValid() ? layout.position.y() - available.y() : layout.position.y()}
         });
-        seedNote.insert(QStringLiteral("placement"),
-                        placementObjectForPosition(screen, pos, QSize(280, 400)));
     }
     m_notes.append(seedNote);
     saveNotes();
@@ -4268,6 +4474,9 @@ void TodoApp::applyNoteWindowLayer(const QString &noteId, bool activate)
 
     if (!wasVisible) {
         return;
+    }
+    if (!m_noteInteractions.value(noteId).active) {
+        applyNoteDisplayLayout(noteId, view);
     }
 
     if (layer == QStringLiteral("bottom")) {

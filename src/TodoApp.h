@@ -114,6 +114,8 @@ public:
     Q_INVOKABLE void updateSetting(const QString &key, const QVariant &value);
     void noteMoveStarted(const QString &noteId);
     void noteResizeStarted(const QString &noteId);
+    void noteMoveEnded(const QString &noteId);
+    void noteResizeEnded(const QString &noteId);
     Q_INVOKABLE QString exportData();
     Q_INVOKABLE QString importData();
     Q_INVOKABLE QString openStoragePath();
@@ -154,9 +156,24 @@ private:
         QPoint offset;
     };
 
-    struct NoteDisplayLayout {
+    struct NoteResolvedLayout {
         QPoint position;
-        QSize size;
+        QSize displaySize;
+        QSize preferredSize;
+        QJsonObject placement;
+    };
+
+    struct NoteUserInteraction {
+        bool active = false;
+        bool resize = false;
+        QPoint startPos;
+        QSize startDisplaySize;
+        QSize startPreferredSize;
+        QPoint lastPos;
+        QSize lastDisplaySize;
+        bool captureFrozen = false;
+        bool pendingCommit = false;
+        qint64 lastChangeMs = 0;
     };
 
     QQuickView *createView(const QUrl &source, const QSize &size, const QSize &minSize, bool transparent, bool resizable);
@@ -182,22 +199,35 @@ private:
     void ensureSeedData();
     void refreshNoteControllers(const QString &noteId = QString());
     void applyNoteWindowLayer(const QString &noteId, bool activate);
-    void scheduleNoteGeometrySave(const QString &noteId, QQuickView *view);
-    void saveNoteGeometry(const QString &noteId, const QQuickView *view);
+    void beginNoteInteraction(const QString &noteId, QQuickView *view, bool resize);
+    void endNoteInteraction(const QString &noteId);
+    void handleNoteGeometryChanged(const QString &noteId, QQuickView *view);
+    void scheduleNoteInteractionTimer(const QString &noteId);
+    void onNoteInteractionTimer(const QString &noteId);
+    void commitNoteInteraction(const QString &noteId, bool force = false);
+    void reassertNoteDisplay(const QString &noteId);
+    bool isLeftMouseButtonDown() const;
     void setupScreenTopologyTracking();
     void trackScreenTopology(QScreen *screen);
     void scheduleScreenTopologyRefresh();
     void refreshNoteWindowsForScreens();
     QScreen *targetScreenForNote(const QJsonObject &note, const NoteScreenSnapshot *snapshot) const;
     void updateNoteScreenSnapshot(const QString &noteId, QScreen *screen, const QPoint &position);
-    QJsonObject placementObjectForPosition(QScreen *screen, const QPoint &position, const QSize &size) const;
-    QPoint positionForPlacement(const QJsonObject &placement, QScreen *screen, const QSize &size) const;
-    QPoint legacyMigratedPosition(QScreen *screen, const QJsonObject &note, const QSize &size) const;
-    NoteDisplayLayout effectiveNoteLayout(QScreen *screen, const QPoint &desiredPosition, const QSize &preferredSize) const;
+    QRect organizerRectForScreen(QScreen *screen) const;
+    QPoint requestedPositionForPlacement(const QJsonObject &placement, QScreen *screen, const QSize &preferredSize) const;
+    NoteResolvedLayout resolveNoteLayout(QScreen *screen,
+                                         const QSize &preferredSize,
+                                         const QPoint &requestedPosition,
+                                         const QJsonObject &xIntent = QJsonObject()) const;
+    QJsonObject v3PlacementForResolved(QScreen *screen,
+                                       const QPoint &position,
+                                       const QSize &displaySize,
+                                       const QSize &preferredSize,
+                                       const QJsonObject &xIntent,
+                                       bool xMovedLeft) const;
+    void applyNoteDisplayLayout(const QString &noteId, QQuickView *view);
     QJsonObject migrateNotePlacement(const QString &noteId, const QJsonObject &note, const QSize &size);
-    QPoint restoredNotePosition(const QJsonObject &note, const QSize &size) const;
     QPoint defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const;
-    QPoint clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const;
     void syncDtkPalette();
     bool effectiveDarkTheme() const;
     void syncSettingFromDtkPalette(Dtk::Gui::DGuiApplicationHelper::ColorType paletteType);
@@ -242,11 +272,11 @@ private:
     QMenu *m_trayMenu = nullptr;
     QHash<QString, QPointer<QQuickView>> m_noteViews;
     QHash<QString, QPointer<NoteController>> m_noteControllers;
-    QHash<QString, QPointer<QTimer>> m_noteGeometrySaveTimers;
+    QHash<QString, QPointer<QTimer>> m_noteInteractionTimers;
     QHash<QString, NoteScreenSnapshot> m_lastNoteScreens;
-    QHash<QString, qint64> m_noteUserGeometryUntil;
-    QHash<QString, qint64> m_noteUserResizeUntil;
+    QHash<QString, NoteUserInteraction> m_noteInteractions;
     QPointer<QTimer> m_screenTopologyRefreshTimer;
+    bool m_applyingNoteLayout = false;
     QPointer<QWindow> m_listWindow;
     QPointer<QQmlEngine> m_listEngine;
     QPointer<QQuickView> m_effectsTestView;
@@ -255,6 +285,7 @@ private:
     QPointer<QQuickView> m_settingsView;
     // QPointer<QQuickView> m_eventEditorView;
     QFileSystemWatcher *m_wallpaperWatcher = nullptr;
+    QFileSystemWatcher *m_organizerWatcher = nullptr;
     TelemetryService *m_telemetry = nullptr;
     QTimer *m_telemetryHeartbeatTimer = nullptr;
     QElapsedTimer m_sessionTimer;

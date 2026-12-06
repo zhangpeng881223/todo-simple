@@ -46,6 +46,8 @@ public:
     Q_INVOKABLE void hide();
     Q_INVOKABLE void beginUserMove();
     Q_INVOKABLE void beginUserResize();
+    Q_INVOKABLE void endUserMove();
+    Q_INVOKABLE void endUserResize();
     Q_INVOKABLE QString summarizeToday();
     Q_INVOKABLE void resetSummaryTemplate();
     Q_INVOKABLE void cycleWindowLayer();

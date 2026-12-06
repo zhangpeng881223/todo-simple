@@ -506,6 +506,8 @@ Item {
                         if (active && root.hostWindow) {
                             noteController.beginUserMove()
                             root.hostWindow.startSystemMove()
+                        } else if (!active) {
+                            noteController.endUserMove()
                         }
                     }
                 }
@@ -1149,6 +1151,8 @@ Item {
                     if (active && root.hostWindow) {
                         noteController.beginUserResize()
                         root.hostWindow.startSystemResize(Qt.BottomEdge | Qt.RightEdge)
+                    } else if (!active) {
+                        noteController.endUserResize()
                     }
                 }
             }
