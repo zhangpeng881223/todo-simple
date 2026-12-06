@@ -183,6 +183,10 @@ private:
     void refreshNoteWindowsForScreens();
     QScreen *targetScreenForNote(const QJsonObject &note, const NoteScreenSnapshot *snapshot) const;
     void updateNoteScreenSnapshot(const QString &noteId, QScreen *screen, const QPoint &position);
+    QJsonObject placementObjectForPosition(QScreen *screen, const QPoint &position, const QSize &size) const;
+    QPoint positionForPlacement(const QJsonObject &placement, QScreen *screen, const QSize &size) const;
+    QPoint legacyMigratedPosition(QScreen *screen, const QJsonObject &note, const QSize &size) const;
+    QJsonObject migrateNotePlacement(const QString &noteId, const QJsonObject &note, const QSize &size);
     QPoint restoredNotePosition(const QJsonObject &note, const QSize &size) const;
     QPoint defaultNotePositionOnScreen(QScreen *screen, const QSize &size) const;
     QPoint clampedNotePosition(const QPoint &position, const QSize &size, QScreen *screen) const;
