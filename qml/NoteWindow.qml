@@ -2,6 +2,7 @@ import QtQuick 2.15
 import QtQuick.Window 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import Qt5Compat.GraphicalEffects as Fx
 import org.deepin.dtk 1.0 as D
 import "components"
 
@@ -22,6 +23,25 @@ Item {
     readonly property color textColor: lightTheme ? "#333333" : "white"
     readonly property color mutedColor: lightTheme ? Qt.rgba(0, 0, 0, 0.42) : Qt.rgba(1, 1, 1, 0.42)
     readonly property color weakColor: lightTheme ? Qt.rgba(0, 0, 0, 0.30) : Qt.rgba(1, 1, 1, 0.30)
+    // The frosted card uses a white foreground with a dark shadow so it stays
+    // readable over both light and dark backdrops. Keep these separate from
+    // textColor/mutedColor so dialogs and tooltips keep their themed palette.
+    readonly property color noteTextColor: "white"
+    readonly property color noteMutedColor: Qt.rgba(1, 1, 1, 0.78)
+    readonly property color noteTextShadowColor: Qt.rgba(0, 0, 0, 0.65)
+
+    Component {
+        id: noteTextShadowEffect
+        Fx.DropShadow {
+            transparentBorder: true
+            horizontalOffset: 0
+            verticalOffset: 1
+            radius: 1.6
+            samples: 6
+            color: root.noteTextShadowColor
+        }
+    }
+
     readonly property color contextMenuColor: lightTheme ? Qt.rgba(245 / 255, 245 / 255, 245 / 255, 0.88)
                                                          : Qt.rgba(42 / 255, 42 / 255, 42 / 255, 0.88)
     readonly property color contextMenuBorderColor: lightTheme ? Qt.rgba(0, 0, 0, 0.08)
@@ -539,9 +559,11 @@ Item {
                     Layout.preferredWidth: Math.min(230, Math.max(60, titleMetrics.width + 8))
                     property string editDraft: noteController.title
                     text: activeFocus ? editDraft : root.displayTitle(noteController.title)
-                    color: root.textColor
+                    color: root.noteTextColor
                     placeholderText: "便签标题"
-                    placeholderTextColor: root.mutedColor
+                    placeholderTextColor: root.noteMutedColor
+                    layer.enabled: true
+                    layer.effect: noteTextShadowEffect
                     selectByMouse: true
                     font.pixelSize: 15
                     font.weight: Font.DemiBold
@@ -867,7 +889,9 @@ Item {
                                 anchors.centerIn: parent
                                 y: -1
                                 text: row.done ? "✓" : ""
-                                color: root.lightTheme ? "#333333" : "white"
+                                color: root.noteTextColor
+                                style: Text.Raised
+                                styleColor: root.noteTextShadowColor
                                 font.pixelSize: 11
                             }
 
@@ -889,7 +913,9 @@ Item {
                             selectByMouse: true
                             wrapMode: root.wrapTodos ? TextEdit.Wrap : TextEdit.NoWrap
                             cursorVisible: activeFocus
-                            color: row.done ? root.mutedColor : root.textColor
+                            color: row.done ? root.noteMutedColor : root.noteTextColor
+                            layer.enabled: true
+                            layer.effect: noteTextShadowEffect
                             font.pixelSize: 13
                             font.strikeout: row.done
                             leftPadding: 6
@@ -969,7 +995,9 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: todoEdit.text.length === 0
                                 text: "新待办"
-                                color: root.mutedColor
+                                color: root.noteMutedColor
+                                style: Text.Raised
+                                styleColor: root.noteTextShadowColor
                                 font.pixelSize: todoEdit.font.pixelSize
                                 font.family: todoEdit.font.family
                             }
@@ -1047,7 +1075,9 @@ Item {
                                     anchors.centerIn: parent
                                     visible: row.confirmingDelete
                                     text: "删除"
-                                    color: "white"
+                                    color: root.noteTextColor
+                                    style: Text.Raised
+                                    styleColor: root.noteTextShadowColor
                                     font.pixelSize: 12
                                 }
 
@@ -1112,13 +1142,17 @@ Item {
 
                 Label {
                     text: noteController.completedCount + "/" + noteController.totalCount + " 完成"
-                    color: root.mutedColor
+                    color: root.noteMutedColor
+                    style: Text.Raised
+                    styleColor: root.noteTextShadowColor
                     font.pixelSize: 11
                 }
                 Item { Layout.fillWidth: true }
                 Label {
                     text: noteController.createdDateText
-                    color: root.mutedColor
+                    color: root.noteMutedColor
+                    style: Text.Raised
+                    styleColor: root.noteTextShadowColor
                     font.pixelSize: 11
                 }
             }
