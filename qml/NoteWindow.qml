@@ -15,8 +15,10 @@ Item {
     readonly property bool systemLightTheme: D.ApplicationHelper.themeType === D.ApplicationHelper.LightType
     readonly property bool lightTheme: app.noteTheme === "light" || (app.noteTheme === "system" && systemLightTheme)
     readonly property real bgOpacity: Math.max(0, Math.min(100, app.opacity)) / 100
-    readonly property int cardRadius: 12
+    readonly property int cardRadius: 8
+    readonly property real fallbackOpacity: Math.max(bgOpacity, 0.6)
     readonly property color cardColor: lightTheme ? Qt.rgba(240 / 255, 240 / 255, 240 / 255, bgOpacity) : Qt.rgba(40 / 255, 40 / 255, 40 / 255, bgOpacity)
+    readonly property color fallbackCardColor: lightTheme ? Qt.rgba(240 / 255, 240 / 255, 240 / 255, fallbackOpacity) : Qt.rgba(40 / 255, 40 / 255, 40 / 255, fallbackOpacity)
     readonly property color textColor: lightTheme ? "#333333" : "white"
     readonly property color mutedColor: lightTheme ? Qt.rgba(0, 0, 0, 0.42) : Qt.rgba(1, 1, 1, 0.42)
     readonly property color weakColor: lightTheme ? Qt.rgba(0, 0, 0, 0.30) : Qt.rgba(1, 1, 1, 0.30)
@@ -480,7 +482,7 @@ Item {
     D.BehindWindowBlur {
         anchors.fill: parent
         cornerRadius: root.cardRadius
-        blendColor: root.cardColor
+        blendColor: valid ? root.cardColor : root.fallbackCardColor
         antialiasing: true
     }
 
@@ -492,7 +494,17 @@ Item {
         color: "transparent"
         clip: true
         border.width: 1
-        border.color: lightTheme ? Qt.rgba(0, 0, 0, 0.10) : Qt.rgba(1, 1, 1, 0.10)
+        border.color: lightTheme ? Qt.rgba(0, 0, 0, 0.08) : Qt.rgba(0, 0, 0, 0.20)
+
+        Rectangle {
+            anchors.fill: parent
+            anchors.margins: 1
+            radius: root.cardRadius
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.10)
+            antialiasing: true
+        }
 
         ColumnLayout {
             anchors.fill: parent

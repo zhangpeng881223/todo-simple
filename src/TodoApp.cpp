@@ -91,6 +91,8 @@ constexpr double WallpaperBrightnessThreshold = 0.55;
 constexpr double DarkThemeRightPanelOpacity = 0.26;
 constexpr double DarkThemeWallpaperBlur = 0.70;
 constexpr int DarkThemeMainAppearanceVersion = 4;
+constexpr int DefaultNoteGlassOpacity = 30;
+constexpr int NoteGlassTintVersion = 1;
 constexpr int TelemetryHeartbeatIntervalMs = 10 * 60 * 1000;
 constexpr int NotePlacementVersion = 3;
 constexpr int NotePlacementMargin = 20;
@@ -994,7 +996,7 @@ TodoApp::TodoApp(QObject *parent)
     m_settings.insert(QStringLiteral("noteTheme"), QStringLiteral("system"));
     m_settings.insert(QStringLiteral("priorityStyle"), QStringLiteral("colorful"));
     m_settings.insert(QStringLiteral("todosWrapEnabled"), true);
-    m_settings.insert(QStringLiteral("opacity"), 60);
+    m_settings.insert(QStringLiteral("opacity"), DefaultNoteGlassOpacity);
     m_settings.insert(QStringLiteral("storagePath"), m_dataDir);
     m_settings.insert(QStringLiteral("mainDefaultTodoAlphaLight"), 0.445);
     m_settings.insert(QStringLiteral("mainPriorityTodoAlphaLight"), 0.275);
@@ -1296,7 +1298,7 @@ QString TodoApp::theme() const { return m_settings.value(QStringLiteral("theme")
 QString TodoApp::noteTheme() const { return m_settings.value(QStringLiteral("noteTheme")).toString(QStringLiteral("system")); }
 QString TodoApp::priorityStyle() const { return m_settings.value(QStringLiteral("priorityStyle")).toString(QStringLiteral("colorful")); }
 bool TodoApp::todosWrapEnabled() const { return m_settings.value(QStringLiteral("todosWrapEnabled")).toBool(true); }
-int TodoApp::opacity() const { return m_settings.value(QStringLiteral("opacity")).toInt(60); }
+int TodoApp::opacity() const { return m_settings.value(QStringLiteral("opacity")).toInt(DefaultNoteGlassOpacity); }
 QString TodoApp::storagePath() const { return m_dataDir; }
 double TodoApp::mainDefaultTodoAlphaLight() const { return numberSetting(m_settings, QStringLiteral("mainDefaultTodoAlphaLight"), 0.445); }
 double TodoApp::mainPriorityTodoAlphaLight() const { return numberSetting(m_settings, QStringLiteral("mainPriorityTodoAlphaLight"), 0.275); }
@@ -4327,6 +4329,20 @@ void TodoApp::loadData()
     }
     m_settings.insert(QStringLiteral("storagePath"), m_dataDir);
     upgradeDefaultSummaryTemplates();
+
+    const int noteGlassTintVersion = m_settings.value(QStringLiteral("noteGlassTintVersion")).toInt(0);
+    if (noteGlassTintVersion < NoteGlassTintVersion) {
+        if (savedSettings.contains(QStringLiteral("opacity"))) {
+            const int savedOpacity = m_settings.value(QStringLiteral("opacity")).toInt(DefaultNoteGlassOpacity);
+            if (savedOpacity > DefaultNoteGlassOpacity) {
+                m_settings.insert(QStringLiteral("opacity"), DefaultNoteGlassOpacity);
+            }
+        }
+        m_settings.insert(QStringLiteral("noteGlassTintVersion"), NoteGlassTintVersion);
+        if (!savedSettings.isEmpty()) {
+            saveSettings();
+        }
+    }
 
     auto settingEquals = [this](const QString &key, double expected) {
         return std::abs(numberSetting(m_settings, key, -1.0) - expected) < 0.0005;
