@@ -15,6 +15,7 @@ Item {
     readonly property bool systemLightTheme: D.ApplicationHelper.themeType === D.ApplicationHelper.LightType
     readonly property bool lightTheme: app.noteTheme === "light" || (app.noteTheme === "system" && systemLightTheme)
     readonly property real bgOpacity: Math.max(0, Math.min(100, app.opacity)) / 100
+    readonly property int cardRadius: 12
     readonly property color cardColor: lightTheme ? Qt.rgba(240 / 255, 240 / 255, 240 / 255, bgOpacity) : Qt.rgba(40 / 255, 40 / 255, 40 / 255, bgOpacity)
     readonly property color textColor: lightTheme ? "#333333" : "white"
     readonly property color mutedColor: lightTheme ? Qt.rgba(0, 0, 0, 0.42) : Qt.rgba(1, 1, 1, 0.42)
@@ -476,12 +477,19 @@ Item {
         }
     }
 
+    D.BehindWindowBlur {
+        anchors.fill: parent
+        cornerRadius: root.cardRadius
+        blendColor: root.cardColor
+        antialiasing: true
+    }
+
     Rectangle {
         id: card
         anchors.fill: parent
-        radius: 12
+        radius: root.cardRadius
         antialiasing: true
-        color: root.cardColor
+        color: "transparent"
         clip: true
         border.width: 1
         border.color: lightTheme ? Qt.rgba(0, 0, 0, 0.10) : Qt.rgba(1, 1, 1, 0.10)
